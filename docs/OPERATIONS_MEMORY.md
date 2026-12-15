@@ -1,5 +1,14 @@
 # Operations memory — Railway
 
+## December 15 full-volume incident (resolved)
+
+- **Symptom:** data pages returned 503 `internal error; reference = ...`; logs showed `SQLITE_IOERR_SHMSIZE`. The 20,000 MB app volume was full.
+- **Cause:** Miniflare's local observability store (`state/v3/observability`), on by default, had recorded debug traces since 2026-10-21 and reached 8.3 GB. The D1 file was 11.3 GB. The app does not use the traces.
+- **Fix:** commit `18b658a`, Railway deployment `02f8d456-5cdd-4a33-a809-c8fdbbb06b0f`. `vite.config.ts` defaults `X_LOCAL_OBSERVABILITY` to `false`; `scripts/start-production.mjs` removes the leftover folder before the server starts.
+- **Verified after deploy:** public endpoints 200, 7,918 MB free (58% used), trace folder absent, the same 8 portfolio transactions and 1 account as before.
+- **Open:** D1 grew from under 5 GB (2026-10-17) to 11.3 GB. The cause is not yet investigated.
+- **Before every deploy:** check free space with `railway ssh -s smallcap-radar "df -BM /app/data"`. This step was missed before the portfolio release earlier that day.
+
 ## October 24 production status (current)
 
 Read-only Railway verification on 2026-10-24 reports production environment `e026cb98-b30b-4760-ab2e-b3fd2ca79d46` healthy with no staged/applying work. App service `smallcap-radar` (`69f028ad-2bd4-4e69-b5c1-277603fa5615`) is `SUCCESS`, latest deployment `befb13d5-628e-4cb9-ac30-b29a8e9eefaf` created 2026-10-23 20:03:25 UTC. `smallcap-radar-volume` (`4a168789-d55f-4353-80a8-100024603c7d`) is 20,000 MB at `/app/data` in `us-west2`. Postgres (`5d89cd5a-a9bd-4bcd-b678-596b45ba5d88`) is `SUCCESS` with its separate 5,000 MB volume.
