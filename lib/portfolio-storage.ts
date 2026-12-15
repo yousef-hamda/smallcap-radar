@@ -50,6 +50,9 @@ export async function readPortfolioTransactions(owner: string) {
   return rows.map(transactionFromRow);
 }
 
+// Cloudflare D1 rejects a statement with more than 100 bound variables ("too
+// many SQL variables"), far below SQLite's own default. Keep lookups under it.
+const D1_LOOKUP_CHUNK=80;
 function placeholders(count: number) { return Array.from({ length: count }, () => '?').join(','); }
 
 async function snapshotMap(symbols: string[]) {
@@ -63,11 +66,11 @@ async function snapshotMap(symbols: string[]) {
     try { snapshots.set(String(row.symbol), JSON.parse(String(row.payload))); } catch { /* corrupted cache is ignored */ }
   }
   const keys = symbols.flatMap(symbol => [`deep:${secUserAgentCacheVersion()}:${symbol}`, `deep:v21:${symbol}`, `deep:v20:${symbol}`, `deep:v19:${symbol}`, `deep:v18:${symbol}`, `deep:v17:${symbol}`, `deep:v16:${symbol}`, `deep:v15:${symbol}`, `deep:v14:${symbol}`, `deep:v13:${symbol}`, `deep:v12:${symbol}`, `deep:v11:${symbol}`, `deep:v10:${symbol}`, `deep:v9:${symbol}`, `deep:v8:${symbol}`, `deep:v7:${symbol}`, `deep:v6:${symbol}`, `deep:v5:${symbol}`, `deep:v4:${symbol}`]);
-  // A portfolio can contain 80 symbols, each with many historical deep-cache
-  // versions. Keep every SQL statement below SQLite's older 999-bind limit.
+  // Every symbol has many historical deep-cache versions, so as few as six
+  // holdings exceed D1's per-statement variable limit without chunking.
   const deepRows:any[]=[];
-  for(let offset=0;offset<keys.length;offset+=400){
-    const chunk=keys.slice(offset,offset+400);
+  for(let offset=0;offset<keys.length;offset+=D1_LOOKUP_CHUNK){
+    const chunk=keys.slice(offset,offset+D1_LOOKUP_CHUNK);
     deepRows.push(...(await db().prepare(`SELECT key,payload,retrieved_at FROM raw_cache WHERE key IN (${placeholders(chunk.length)})`).bind(...chunk).all()).results as any[]);
   }
   deepRows.sort((left,right)=>String(left.retrieved_at).localeCompare(String(right.retrieved_at)));

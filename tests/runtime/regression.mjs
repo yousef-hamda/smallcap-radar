@@ -445,6 +445,32 @@ test('portfolio API persists isolated trades, validates balances and supports up
  const removed=await call(portfolioDELETE,'DELETE',{id});assert.equal(removed.status,200);assert.deepEqual((await removed.json()).transactions,[]);
  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM portfolio_revisions WHERE owner=?').get(owner).count,0,'empty anonymous portfolios do not leave revision rows');
 });
+test('portfolio saves trades past five symbols without exceeding the D1 100-variable limit',async()=>{
+ // Each holding has many historical deep-cache keys; the sixth distinct symbol
+ // used to push one IN (...) lookup over D1's limit after the trade was saved.
+ const symbols=Array.from({length:12},(_,index)=>`LIM${String.fromCharCode(65+index)}`),asOf='2026-01-02T00:00:00.000Z';
+ for(const [index,symbol] of symbols.entries())await db().prepare('INSERT INTO raw_cache(key,source,retrieved_at,payload) VALUES(?,?,?,?)').bind(`deep:v${index%2?21:4}:${symbol}`,'synthetic test',asOf,JSON.stringify({symbol,name:`Synthetic ${symbol}`,price:20+index,asOf})).run();
+ try{
+  const initial=await portfolioGET(new Request('https://radar.test/api/portfolio')),cookie=initial.headers.get('set-cookie').split(';')[0];
+  for(const [index,symbol] of symbols.entries()){
+   const response=await portfolioPOST(new Request('https://radar.test/api/portfolio',{method:'POST',headers:{origin:'https://radar.test',cookie,'content-type':'application/json'},body:JSON.stringify({symbol,side:'buy',quantity:1,price:10,fees:0,tradeDate:'2026-01-01',note:''})}));
+   const payload=await response.json();assert.equal(response.status,200,`trade ${index+1}: ${payload.error}`);assert.equal(payload.positions.length,index+1);
+  }
+  const loaded=await (await portfolioGET(new Request('https://radar.test/api/portfolio?refresh=1',{headers:{cookie}}))).json();
+  assert.equal(loaded.transactions.length,symbols.length);
+  for(const [index,symbol] of symbols.entries())assert.equal(loaded.quotes[symbol].price,20+index,`${symbol} keeps its cached price from every lookup chunk`);
+ }finally{await db().prepare("DELETE FROM raw_cache WHERE key LIKE 'deep:%:LIM_'").run();}
+});
+test('a trade saved before a refresh failure is reported as saved so it is not entered twice',async()=>{
+ const initial=await portfolioGET(new Request('https://radar.test/api/portfolio')),cookie=initial.headers.get('set-cookie').split(';')[0],owner=`visitor:${cookie.match(/radar-visitor=([^;]+)/)?.[1]}`;
+ const prepare=runtimeEnv.DB.prepare;
+ runtimeEnv.DB.prepare=(sql,...rest)=>{if(sql.includes('portfolio-quote')||sql.startsWith('SELECT key,retrieved_at,payload FROM raw_cache'))throw Error('D1_ERROR: injected read failure');return prepare(sql,...rest);};
+ try{
+  const response=await portfolioPOST(new Request('https://radar.test/api/portfolio',{method:'POST',headers:{origin:'https://radar.test',cookie,'content-type':'application/json'},body:JSON.stringify({symbol:'TEST',side:'buy',quantity:1,price:10,fees:0,tradeDate:'2026-01-01',note:''})}));
+  const payload=await response.json();assert.equal(response.status,503);assert.equal(payload.saved,true);assert.match(payload.error,/لا تُدخلها مرة أخرى/);assert.doesNotMatch(payload.error,/D1_ERROR/);
+ }finally{runtimeEnv.DB.prepare=prepare;}
+ assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM portfolio_transactions WHERE owner=?').get(owner).count,1);
+});
 test('portfolio search is bounded and uses the current official listing directory',async()=>{
  const response=await portfolioGET(new Request('https://radar.test/api/portfolio?q=TEST'));assert.equal(response.status,200);assert.equal((await response.json()).results[0].symbol,'TEST');
  assert.equal((await portfolioGET(new Request('https://radar.test/api/portfolio?q='+encodeURIComponent('X'.repeat(101))))).status,400);

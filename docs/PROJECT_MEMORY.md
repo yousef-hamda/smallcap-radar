@@ -1,5 +1,14 @@
 # Project memory — Small-Cap Radar
 
+## December 15 portfolio save fix (local; not deployed)
+
+- **Symptom:** adding a trade showed `D1_ERROR: too many SQL variables at offset 261: SQLITE_ERROR`.
+- **Cause:** D1 allows 100 bound variables per statement. `snapshotMap` in `lib/portfolio-storage.ts` looks up 19 deep-cache keys per symbol in chunks of 400, so 5 distinct symbols (95 keys) worked and the 6th (114) failed. Offset 261 is the 101st `?` of that query. Sold-out symbols count too, because the lookup uses every symbol in the ledger.
+- **Side effect:** the lookup ran after the trade was committed, so the error appeared although the trade was saved. Retrying could create duplicate trades. Loading the portfolio failed for the same reason. Duplicates must be reviewed by the owner; nothing deletes them automatically.
+- **Fix:** lookups use chunks of 80. If a write commits but the refreshed view fails, `/api/portfolio` returns 503 with `saved:true` and a message not to enter it again.
+- **Rule:** keep every D1 statement at 100 binds or fewer, counting extra binds such as `run_id`.
+- **Tests:** two cases in `tests/runtime/regression.mjs`; run `npm run test:runtime`.
+
 ## October 24 production continuation (current)
 
 The current code release remains commit `5bfeba7` on branch `codex/opportunity-algorithm-20261012`, deployed to Railway as `befb13d5-628e-4cb9-ac30-b29a8e9eefaf` (`SUCCESS`). Railway's production environment has no staged or applying work. Both `smallcap-radar` and `Postgres` report `SUCCESS`; the app's 20 GB `smallcap-radar-volume` remains mounted at `/app/data`, and Postgres has its separate 5 GB volume.

@@ -62,6 +62,18 @@ async function respond(request: Request, identity: VisitorIdentity, forceRefresh
   return response;
 }
 
+// The ledger change is already committed here. If only the refreshed view fails,
+// say so explicitly: a generic error invites the user to enter the trade twice.
+async function respondAfterWrite(request: Request, identity: VisitorIdentity) {
+  try { return await respond(request, identity); }
+  catch (error) {
+    console.error('[portfolio] saved, but the refreshed view failed', error);
+    const response = json({ saved: true, error: 'حُفظ التغيير في محفظتك، لكن تعذّر تحديث العرض. لا تُدخلها مرة أخرى؛ أغلق النافذة وحدّث الصفحة.' }, 503);
+    if (identity.cookie) response.headers.set('Set-Cookie', identity.cookie);
+    return response;
+  }
+}
+
 export async function GET(request: Request) {
   try {
     const url = new URL(request.url), query = url.searchParams.get('q')?.trim() || '';
@@ -96,7 +108,7 @@ export async function POST(request: Request) {
       .bind(id, identity.owner, asset.symbol, asset.name, parsed.data.side, parsed.data.quantity, parsed.data.price, parsed.data.fees, parsed.data.tradeDate, parsed.data.note, JSON.stringify(asset.metadata), now, now,identity.owner,revision));
     if(!saved)return json({error:'تغيّرت المحفظة أثناء الحفظ؛ أعد المحاولة.'},409);
     invalidatePortfolioCache(identity.owner);
-    return await respond(request, identity);
+    return await respondAfterWrite(request, identity);
   } catch (error: any) { return json({ error: error.message || 'تعذّر حفظ العملية.' }, statusOf(error,503)); }
 }
 
@@ -120,7 +132,7 @@ export async function PUT(request: Request) {
       .bind(asset.symbol, asset.name, parsed.data.side, parsed.data.quantity, parsed.data.price, parsed.data.fees, parsed.data.tradeDate, parsed.data.note, JSON.stringify(asset.metadata), now, parsed.data.id, identity.owner,identity.owner,revision));
     if(!saved)return json({error:'تغيّرت المحفظة أثناء التعديل؛ أعد المحاولة.'},409);
     invalidatePortfolioCache(identity.owner);
-    return await respond(request, identity);
+    return await respondAfterWrite(request, identity);
   } catch (error: any) { return json({ error: error.message || 'تعذّر تعديل العملية.' }, statusOf(error,503)); }
 }
 
@@ -138,6 +150,6 @@ export async function DELETE(request: Request) {
     const saved=await commitAtRevision(identity.owner,revision,db().prepare('DELETE FROM portfolio_transactions WHERE id=? AND owner=? AND EXISTS(SELECT 1 FROM portfolio_revisions WHERE owner=? AND revision=?)').bind(id, identity.owner,identity.owner,revision),true);
     if(!saved)return json({error:'تغيّرت المحفظة أثناء الحذف؛ حدّث الصفحة وأعد المحاولة.'},409);
     invalidatePortfolioCache(identity.owner);
-    return await respond(request, identity);
+    return await respondAfterWrite(request, identity);
   } catch (error: any) { return json({ error: error.message || 'تعذّر حذف العملية.' }, statusOf(error,503)); }
 }
