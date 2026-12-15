@@ -17,7 +17,7 @@ export type OpportunityEvidence = {
   rationale: string;
   sources: Provenance[];
   confidence?: 'low' | 'medium' | 'high';
-  calculation?: { rubricId: string; inputs: Array<{ name: string; value: string | number; unit?: string }> };
+  calculation?: { rubricId: string; inputs: Array<{ name: string; value: string | number; unit?: string }>; replayContext?: {schemaVersion:string;[key:string]:unknown} };
   conflicts?: string[];
 };
 
@@ -353,13 +353,14 @@ export function evaluateOpportunity(
     ? 'Financing review found clean or mild risk.'
     : 'Financing risk is unknown or elevated; verify capital needs and dilution before treating this as an investment candidate.', 'evidence');
   if((!sourceEligible || !materialReviewedCatalyst || !financingReviewed)&&thesis.action==='candidate-review')thesis.action='research-required';
+  const fingerprintSnapshot={...snapshot};delete fingerprintSnapshot.peerReplayCandidates;
   return {
     strategy: OPPORTUNITY_SPEC.id,
     version: OPPORTUNITY_SPEC.version,
     hash: opportunitySpecHash(),
     asOf: snapshot.asOf,
     snapshotHash: opportunitySnapshotHash(snapshot),
-    evaluationHash: evaluationFingerprint({ snapshot, factors, score, horizonMonths, riskTolerance,thesis }),
+    evaluationHash: evaluationFingerprint({ snapshot:fingerprintSnapshot, factors, score, horizonMonths, riskTolerance,thesis }),
     thesis,
     researchState,
     sourceEligible,
@@ -414,7 +415,7 @@ export function isCurrentOpportunityEvaluation(value: unknown): value is Opportu
     && Math.abs(evaluation.modelInputCoveragePct - Math.round(evaluation.factors.reduce((sum, factor) => sum + factor.modelInputCoveragePct * factor.weight / 100, 0) * 100) / 100) < 1e-8;
 }
 
-export function opportunitySnapshotHash(snapshot: Snapshot) { return evaluationFingerprint(snapshot); }
+export function opportunitySnapshotHash(snapshot: Snapshot) { const stable={...snapshot};delete stable.peerReplayCandidates;return evaluationFingerprint(stable); }
 
 /** Factor grades have hundredth precision. Sum integer thousandths and round
  * once to a final hundredth, avoiding floating point half-cent errors. */

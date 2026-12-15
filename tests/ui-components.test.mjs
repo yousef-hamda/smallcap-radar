@@ -106,6 +106,14 @@ test('radar exposes one opportunity category, favorites and portfolio without bo
  assert.doesNotMatch(html,/bottom-nav|terminal-shell|sidebar-head/);
 });
 
+test('methodology distinguishes formula completeness from per-stock data coverage',async()=>{
+ const source=await readFile(path.join(root,'app/page.tsx'),'utf8');
+ assert.match(source,/اكتمال حساب المعادلة/);
+ assert.match(source,/لا يعني اكتمال بيانات السهم/);
+ assert.match(source,/تظهر تغطية المدخلات ومراجعة المصادر لكل سهم على بطاقته/);
+ assert.doesNotMatch(source,/تغطية الدرجات الحسابية/);
+});
+
 test('a dated saved profile cannot replace a newer completed-session quote',async()=>{
  const {mergeRecentQuote}=await vite.ssrLoadModule('/app/page.tsx');
  const source=(periodEnd,availableAt)=>({source:'fixture',periodEnd,availableAt,retrievedAt:availableAt,confidence:'high'});
@@ -126,12 +134,32 @@ test('company profile consumes only the canonical Opportunity evaluation',async(
  assert.match(route,/evaluateOpportunityDossier\(snapshot,opportunityDossierFromSnapshot\(snapshot\)\)/);
 });
 
+test('company profile exposes collapsed Arabic availability diagnostics only for the exact evaluated snapshot and horizon',async()=>{
+ const [source,module,engine]=await Promise.all([readFile(path.join(root,'app/company-sheet.tsx'),'utf8'),vite.ssrLoadModule('/app/company-sheet.tsx'),vite.ssrLoadModule('/lib/opportunity-engine.ts')]);
+ assert.match(source,/درجة التقييم الموزونة/);assert.doesNotMatch(source,/درجة النموذج المطلقة/);
+ assert.match(source,/opportunitySnapshotHash\(exactRatedSnapshot\)!==evaluation\.snapshotHash/);
+ assert.match(source,/snapshot\.asOf!==evaluation\.asOf/);
+ assert.match(source,/matchingAvailabilityReport\(s,opportunityEvaluation\)/);
+ const snapshot={symbol:'AUDIT',name:'Fixture',asOf:'2026-10-03T12:00:00Z',revenue:987654321,provenance:{}};
+ const evaluation=engine.evaluateOpportunity(snapshot,{}, {horizonMonths:9});
+ const report=module.matchingAvailabilityReport(snapshot,evaluation);
+ assert.equal(report.horizonMonths,9);
+ assert.equal(module.matchingAvailabilityReport({...snapshot,history:[{date:'2026-10-02',close:10}],provenance:{history:{source:'display only',url:'https://example.test/chart',periodEnd:'2026-10-02',availableAt:'2026-10-03T12:00:00Z',retrievedAt:'2026-10-03T12:00:00Z',currency:'USD',confidence:'low',rightsStatus:'unknown'}}},evaluation)?.horizonMonths,9);
+ assert.equal(module.matchingAvailabilityReport({...snapshot,revenue:987654322},evaluation),null);
+ assert.equal(module.matchingAvailabilityReport({...snapshot,asOf:'2026-10-04T12:00:00Z'},evaluation),null);
+ assert.equal(module.matchingAvailabilityReport(snapshot,{...evaluation,snapshotHash:'mismatch'}),null);
+ assert.equal(module.matchingAvailabilityReport(snapshot,{...evaluation,horizonMonths:121}),null);
+ const html=renderToStaticMarkup(React.createElement(module.OpportunityAvailabilityBreakdown,{report,horizonMonths:evaluation.horizonMonths,asOf:evaluation.asOf}));
+ assert.match(html,/فجوات مدخلات العوامل/);assert.match(html,/حالة الحقوق/);assert.match(html,/لا يغيّر الدرجة أو النقاط أو التغطية/);assert.match(html,/لا يثبت صلاحية البيانات أو حقوق استخدامها أو إعادة توزيعها/);
+ assert.doesNotMatch(html,/987654321/);
+});
+
 test('radar displays numeric research scores, original ranks and separate session and snapshot dates',async()=>{
  const source=await readFile(path.join(root,'app/page.tsx'),'utf8');
  const storage=await readFile(path.join(root,'lib/storage.ts'),'utf8');
  assert.match(source,/e\.score\.toFixed\(2\)/);
- assert.match(source,/درجة النموذج المطلقة/);assert.match(source,/rank:payload\.rankPositions\?\.\[index\]/);
- assert.match(source,/في القائمة الكاملة/);assert.match(source,/مراجعة المصادر \{e\.coveragePct\.toFixed\(0\)\}%/);
+ assert.match(source,/درجة التقييم الموزونة/);assert.match(source,/rank:payload\.rankPositions\?\.\[index\]/);
+ assert.match(source,/في القائمة الكاملة/);assert.match(source,/مدخلات التقييم الآلي \{e\.modelInputCoveragePct\.toFixed\(0\)\}%/);assert.match(source,/مراجعة المصادر \{e\.coveragePct\.toFixed\(0\)\}%/);
  assert.match(source,/تغير آخر جلسة/);assert.match(source,/لقطة البيانات <time dir="ltr">\{day\(s\.asOf\)\}/);
  assert.match(storage,/ROW_NUMBER\(\) OVER/);assert.match(storage,/symbol COLLATE BINARY ASC/);
  assert.match(storage,/ensureRunEvaluations/);

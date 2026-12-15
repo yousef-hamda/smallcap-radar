@@ -188,3 +188,4 @@ button,input{font:inherit}button,a{-webkit-tap-highlight-color:transparent}butto
 .detail-price-label{flex-basis:100%;color:#b2bcb5;font-size:12px;line-height:1.4}
 @media(max-width:420px){.stock-card.opportunity{min-height:0}.card-session{margin-top:14px}.card-session b{font-size:21px}.opportunity-score em{max-width:none}}
 @media(prefers-reduced-motion:reduce){.stock-card.opportunity{transition:none}}
+.availability-breakdown{border:1px solid var(--line);border-radius:12px;padding:12px;background:#101012}.availability-breakdown>p{line-height:1.8}.availability-factor{border-top:1px solid var(--line);padding-top:8px;margin-top:12px}.availability-factor h4{margin:0 0 7px;color:#d4d4d8}.availability-factor ul{padding-inline-start:20px}.availability-factor>ul>li{padding:5px 0}.availability-factor>ul>li>b,.availability-factor>ul>li>span{display:block}.availability-inputs{color:#9da5a0;font-size:12px}.availability-inputs small{display:block}

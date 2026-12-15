@@ -9,6 +9,7 @@ import {reconcile} from '../../.test-build/reconcile.mjs';
 import {setHistoryResult,setOpportunityResearchResult,setUniverse,setBulkQuoteTransform,universeCalls,setIntradayResult,opportunityCalls,resetOpportunityCalls,historyRequests,setObservedCompanyDescription,HistoricalSessionsUnavailableError} from './providers.mjs';
 import {evaluateStrategy} from '../../.test-build/engine.mjs';
 import {proxyOpportunityEvidence} from '../../.test-build/opportunity-proxies.mjs';
+import {replayOpportunityFactor} from '../../research/opportunity-grade-replay.mjs';
 import {opportunitySpecHash} from '../../.test-build/opportunity-spec.mjs';
 import {fixtures} from '../../.test-build/fixtures.mjs';
 import {ensureSchema,db,currentHash,readState,insertSnapshot,invalidateStateCache,readResearchConflictCount,migrateCompatibleAcquisitionRuns,publishResearchFitRankProjectionBatch,publishRunAggregatesBatch,advanceRunEvaluationsBatch} from '../../.test-build/storage.mjs';
@@ -1407,7 +1408,7 @@ test('evaluation repair resumes bounded phases, keeps the prior rank release, an
  let peerBindCount=0,ticks=0;const originalPrepare=runtimeEnv.DB.prepare;
  runtimeEnv.DB.prepare=sql=>{const statement=originalPrepare(sql);if(String(sql).includes("FROM json_each(?)")){const bind=statement.bind.bind(statement);statement.bind=(...values)=>{peerBindCount=values.length;return bind(...values);};}return statement;};
  try{while(!result.done&&ticks++<40){result=await advanceRunEvaluationsBatch(id,8);assert.notEqual(result.phase,'restart');}}finally{runtimeEnv.DB.prepare=originalPrepare;}
- assert.equal(peerBindCount,3,'the peer lookup uses one JSON target bind plus run and generation, staying below D1’s 100-bind limit');
+ assert.equal(peerBindCount,5,'the peer lookup binds one JSON target plus run and generation for both the matching CIK set and complete candidate rows, staying below D1’s 100-bind limit');
  assert.equal(result.done,true);assert(ticks>3,'peers, canonical, listing counts, evaluation and publication resume on separate bounded calls');
  const ranks=(await db().prepare('SELECT r.symbol,r.rank_position,r.score FROM opportunity_rankings r WHERE r.run_id=? ORDER BY r.rank_position').bind(id).all()).results;
  assert.deepEqual(ranks.map(row=>row.symbol),[...symbols].sort(),'equal scores use the existing binary symbol tie-break');
@@ -1456,6 +1457,9 @@ test('staged peer lookup matches canonical peer selection at the exact 45-day bo
  const target=persisted.find(snapshot=>snapshot.symbol==='PEER-TARGET'),storedTarget=persisted.find(snapshot=>snapshot.symbol==='PEER-TARGET');
  assert.deepEqual(storedTarget.peerContext,peerContext(target,observations),'SQL staging and the canonical in-memory peer implementation agree on source checks, issuer dedupe, nearest peers, and exact date distance');
  assert(!storedTarget.peerContext.peers.some(peer=>peer.symbol==='PEER-OUTSIDE'));assert(storedTarget.peerContext.peers.some(peer=>peer.symbol==='PEER-4'));
+ const targetEvaluation=JSON.parse((await db().prepare('SELECT evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol=?').bind(id,'PEER-TARGET').first()).evaluation).opportunity,peerFactor=targetEvaluation.factors.find(item=>item.id==='competitivePosition'),peerReplay=peerFactor.calculation.replayContext;
+ assert.equal(peerReplay.peerCandidateSet.complete,true);assert(peerReplay.peerCandidateSet.candidates.some(peer=>peer.symbol==='PEER-ALT'),'raw alternate listing must be retained so replay can independently apply the duplicate-conflict rule');assert(peerReplay.peerCandidateSet.candidates.some(peer=>peer.symbol==='PEER-4'));
+ assert.deepEqual(replayOpportunityFactor('competitivePosition',{...peerFactor,featureValue:peerFactor.score/10}),{status:'verified',score:peerFactor.score,errors:[]});
  await db().prepare('DELETE FROM fundamental_snapshots WHERE run_id=?').bind(id).run();await db().prepare('DELETE FROM strategy_runs WHERE id=?').bind(id).run();invalidateStateCache();
 });
 

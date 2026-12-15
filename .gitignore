@@ -47,4 +47,5 @@ next-env.d.ts
 *.tsbuildinfo
 
 /.verification/
+/.local-data/
 /output/playwright/

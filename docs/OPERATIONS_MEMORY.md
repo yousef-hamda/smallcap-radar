@@ -6,7 +6,9 @@
 - **Cause:** Miniflare's local observability store (`state/v3/observability`), on by default, had recorded debug traces since 2026-10-21 and reached 8.3 GB. The D1 file was 11.3 GB. The app does not use the traces.
 - **Fix:** commit `18b658a`, Railway deployment `02f8d456-5cdd-4a33-a809-c8fdbbb06b0f`. `vite.config.ts` defaults `X_LOCAL_OBSERVABILITY` to `false`; `scripts/start-production.mjs` removes the leftover folder before the server starts.
 - **Verified after deploy:** public endpoints 200, 7,918 MB free (58% used), trace folder absent, the same 8 portfolio transactions and 1 account as before.
-- **Open:** D1 grew from under 5 GB (2026-10-17) to 11.3 GB. The cause is not yet investigated.
+- **D1 growth (measured read-only, 2026-12-15):** 336,225 old stock snapshots are kept forever: 3.8 GB in `snapshot_archives`, plus their summaries in `fundamental_snapshots` (4.1 GB including about 2 GB for the newest scans). Each scan stores about 7,550 stocks twice (scan and `:ratings-v5`). Estimated growth is 0.35 GB per scan, roughly 0.28 GB per day at the late-October pace, so about 7.9 GB free lasts about one month. No retention limit exists yet.
+- **Scan pause:** low storage had paused scanning (`pausedForCapacity`). No scan activity was logged from 2026-10-31 until 2026-12-15, so ratings in that period were stale.
+- **Do not deploy the saved replay context yet:** the working-tree scoring changes produced identical scores on 7,528 real rows from 2026-10-21, but saved evaluations grew from 237 MB to 876 MB per run (about 41 to 82 MB gzipped). They also make every saved rating without that context be recalculated and rewritten. Bound or relocate that trace first.
 - **Before every deploy:** check free space with `railway ssh -s smallcap-radar "df -BM /app/data"`. This step was missed before the portfolio release earlier that day.
 
 ## October 24 production status (current)

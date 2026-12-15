@@ -14,6 +14,7 @@ import {parseFilingObservations,persistFilingDocument} from '../../.test-build/f
 import {env as runtimeEnv} from '../runtime/env.mjs';
 import {derivedEvidence} from '../../.test-build/evidence.mjs';
 import {reviewShareSplits} from '../../.test-build/research.mjs';
+import {replayOpportunityFactor} from '../../research/opportunity-grade-replay.mjs';
 
 const asOf='2026-10-03T12:00:00Z';
 const source=(start='2026-01-01',end='2026-06-30')=>({source:'SEC fixture',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json',periodStart:start,periodEnd:end,availableAt:'2026-08-01T00:00:00Z',retrievedAt:asOf,currency:'USD',rightsStatus:'redistribution-permitted',confidence:'high'});
@@ -59,6 +60,7 @@ test('intrinsic sensitivities use owner cash flow and a conservative earnings cr
  for(const item of thesis.valuation.scenarios){assert.equal(item.equityValue,Math.min(item.cashflowValue,item.earningsValue));assert.equal(item.upside,item.valuePerSecurity/s.price-1);assert.equal(item.discount,1-s.price/item.valuePerSecurity);}
  assert.notEqual(base.upside,base.discount);assert(intrinsicValuationGrade(thesis)>=0);
  const evaluation=evaluateOpportunity(s);assert.equal(evaluation.factors[0].calculation.rubricId,'valuation-model-v5-opportunity');assert(evaluation.factors[0].calculation.inputs.some(item=>item.name==='base:intrinsic estimate'));assert.equal(evaluation.thesis.action,'research-required');
+ const proxy=proxyOpportunityEvidence(s).valuation;assert.equal(proxy.calculation.replayContext.schemaVersion,'opportunity-valuation-factor-replay-v1');assert.deepEqual(replayOpportunityFactor('valuation',{...proxy,featureValue:proxy.score/10}),{status:'verified',score:proxy.score,errors:[]},'structured replay must reproduce the unchanged production valuation score');
 });
 
 test('intrinsic valuation recognizes a break-even bear case without changing factor weights',()=>{
@@ -203,6 +205,29 @@ test('comparable peers require distinct issuers, fiscal windows and sufficient o
  assert.equal(uniqueIssuerPeers([...peers,peers[0]]).length,6);
  assert.equal(peerContext(own,peers.map(p=>({...p,end:'2024-12-31'}))).grade,null);
  assert.equal(peerContext(own,peers.map(p=>({...p,sic:9999}))).grade,null);
+});
+
+test('competitive-position proxy replays issuer margins, derived growth and canonical peer percentile',()=>{
+ const own=valuationFixture();own.provenance.industryModel={...source(),tag:'SIC 3571: Computer equipment'};own.grossMargin=.6;own.provenance.grossMargin=source();own.operatingMarginTrend=.05;own.provenance.operatingMarginTrend=source();own.revenueGrowth=.2;own.provenance.revenueGrowth=source('2025-01-01','2025-12-31');
+ for(const period of own.opportunityResearch.earnings.annual)period.metrics.grossProfit={value:period.metrics.revenue.value*.6,unit:'USD',source:period.metrics.revenue.source};
+ const observation=peerObservation(own),candidates=Array.from({length:24},(_,i)=>{const peer=structuredClone(own),revenue=observation.revenue*(.3+i*.1),grossMargin=i/40,cik=i+2,url=`https://data.sec.gov/api/xbrl/companyfacts/CIK${String(cik).padStart(10,'0')}.json`;peer.symbol=`PEER${i}`;peer.cik=cik;peer.provenance.industryModel={...source(),url,tag:'SIC 3571: Computer equipment'};for(const period of peer.opportunityResearch.earnings.annual){const sourceMetric={...source(period.start,period.end),url};period.metrics.revenue={value:revenue,unit:'USD',source:sourceMetric};period.metrics.grossProfit={value:revenue*grossMargin,unit:'USD',source:sourceMetric};}return peerObservation(peer);});
+ own.peerContext=peerContext(own,candidates);own.peerReplayCandidates=candidates;const model=proxyOpportunityEvidence(own).competitivePosition;
+ assert.equal(model.calculation.replayContext.peerCandidateSet.candidates.length,24,'full pre-cap candidates must be retained in replay context');
+ assert(model.sources.some(source=>source.url===candidates[23].sources[0].url),'non-selected candidates that affect selection are included in source-rights lineage');
+ assert(model.calculation.inputs.some(item=>item.name.startsWith('peer:')&&item.name.endsWith(':gross-margin')));
+ assert.deepEqual(replayOpportunityFactor('competitivePosition',{...model,featureValue:model.score/10}),{status:'verified',score:model.score,errors:[]});
+ const tamper=mutate=>{const audit={...model,featureValue:model.score/10,calculation:structuredClone(model.calculation)};mutate(audit);assert.notEqual(replayOpportunityFactor('competitivePosition',audit).status,'verified');};
+ const firstSelectedName=model.calculation.inputs.find(item=>item.name.startsWith('peer:')&&item.name.endsWith(':gross-margin')).name.split(':')[1];
+ tamper(a=>{const index=a.calculation.replayContext.peerCandidateSet.candidates.findIndex(peer=>peer.symbol===firstSelectedName);a.calculation.replayContext.peerCandidateSet.candidates.splice(index,1);});
+ tamper(a=>{a.calculation.replayContext.peerCandidateSet.candidates.find(peer=>peer.symbol===firstSelectedName).revenue*=1.5;});
+ tamper(a=>{a.calculation.inputs.find(item=>item.name==='industry-peer-gross-margin:grade').value=0;});
+ tamper(a=>{a.calculation.inputs.find(item=>item.name==='growth:revenueGrowth').value+=.1;});
+ tamper(a=>{a.calculation.inputs.find(item=>item.name==='gross-margin:grossMargin').value+=.1;});
+ tamper(a=>{a.score+=1;});
+ const reordered=structuredClone(model);reordered.calculation.replayContext.peerCandidateSet.candidates.reverse();assert.deepEqual(replayOpportunityFactor('competitivePosition',{...reordered,featureValue:reordered.score/10}),{status:'verified',score:model.score,errors:[]},'selection must not depend on input row order');
+ const peerEntries=model.calculation.inputs.map((item,index)=>item.name.startsWith('peer:')?index:-1).filter(index=>index>=0);assert(peerEntries.length>=2);const reorderedTrace=structuredClone(model);[reorderedTrace.calculation.inputs[peerEntries[0]],reorderedTrace.calculation.inputs[peerEntries[1]]]=[reorderedTrace.calculation.inputs[peerEntries[1]],reorderedTrace.calculation.inputs[peerEntries[0]]];assert.notEqual(replayOpportunityFactor('competitivePosition',{...reorderedTrace,featureValue:model.score/10}).status,'verified');
+ const conflicting=structuredClone(own);conflicting.peerReplayCandidates=conflicting.peerReplayCandidates.slice(0,5);const alternate=structuredClone(conflicting.peerReplayCandidates[0]);alternate.symbol='ALT';alternate.replayContext.issuer.symbol='ALT';alternate.grossMargin=.99;alternate.replayContext.issuer.annual[0].metrics.grossProfit.value=alternate.revenue*.99;conflicting.peerReplayCandidates.push(alternate);conflicting.peerContext=peerContext(conflicting,conflicting.peerReplayCandidates);const conflictModel=proxyOpportunityEvidence(conflicting).competitivePosition;assert.equal(conflictModel.calculation.inputs.find(item=>item.name==='industry-peer-gross-margin:grade').value,'missing-zero');assert.deepEqual(replayOpportunityFactor('competitivePosition',{...conflictModel,featureValue:conflictModel.score/10}),{status:'verified',score:conflictModel.score,errors:[]});
+ const incomplete={...own,peerReplayCandidates:undefined};const incompleteModel=proxyOpportunityEvidence(incomplete).competitivePosition;assert.equal(replayOpportunityFactor('competitivePosition',{...incompleteModel,featureValue:incompleteModel.score/10}).status,'unsupported','selected peer list alone cannot prove top-20 selection');
 });
 test('SEC artifacts survive module reload, validate hashes and identities, and expire without stale substitution',async()=>{
  const url='https://data.sec.gov/api/xbrl/companyfacts/CIK0000000007.json',now=Date.now(),payload={cik:7,facts:{'us-gaap':{}}};
