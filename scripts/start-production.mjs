@@ -1,9 +1,10 @@
 import {refreshListingDirectory} from './sync-listing-directory.mjs';
-import {readStorageCapacity} from './storage-capacity.mjs';
+import {readStorageCapacity,removeLocalTraceStore} from './storage-capacity.mjs';
 import {spawn} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 import {schedulerDelay} from './scheduler-policy.mjs';
 
+try{if(removeLocalTraceStore(process.env.RAILWAY_VOLUME_MOUNT_PATH))console.log('[storage] removed local debug traces');}catch(error){console.error('[storage] debug trace removal failed',error instanceof Error?error.name:'UnknownError');}
 const child=spawn(process.execPath,['node_modules/vite/bin/vite.js','preview'],{stdio:'inherit',env:{...process.env,CLOUDFLARE_INCLUDE_PROCESS_ENV:'true',WRANGLER_LOG_PATH:'.wrangler/wrangler.log'}});
 let stopped=false;
 for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>{stopped=true;child.kill(signal);});

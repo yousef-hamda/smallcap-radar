@@ -13,3 +13,12 @@ export function readStorageCapacity(mountPath) {
  try{return {reusableBytes:Number(database.prepare('PRAGMA freelist_count').get().freelist_count)*Number(database.prepare('PRAGMA page_size').get().page_size),filesystemFreeBytes};}
  finally{database.close();}
 }
+/** Remove leftover Miniflare debug traces before the server opens the volume.
+ * They hold no application data; D1, KV and R2 state live in sibling folders. */
+export function removeLocalTraceStore(mountPath) {
+ if(!mountPath)return false;
+ const directory=path.join(mountPath,'state/v3/observability');
+ if(!fs.existsSync(directory))return false;
+ fs.rmSync(directory,{recursive:true,force:true});
+ return true;
+}

@@ -44,6 +44,9 @@ export default defineConfig(async () => {
   process.env.WRANGLER_WRITE_LOGS ??= "false";
   process.env.WRANGLER_LOG_PATH ??= ".wrangler/logs";
   process.env.MINIFLARE_REGISTRY_PATH ??= ".wrangler/registry";
+  // Miniflare otherwise records every request and query in an unbounded trace
+  // database under persistState, which filled the production volume.
+  process.env.X_LOCAL_OBSERVABILITY ??= "false";
 
   // Wrangler snapshots its log path while the Cloudflare plugin is imported.
   const { cloudflare } = await import("@cloudflare/vite-plugin");
