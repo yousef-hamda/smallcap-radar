@@ -487,7 +487,8 @@ test('offline snapshot labels saved view, search, page and remaining results',as
 
 test('portfolio quote refresh does not write display quotes into the database',async()=>{
  const source=await readFile(path.join(root,'lib/portfolio-storage.ts'),'utf8');
- assert.match(source,/for\(let offset=0;offset<keys\.length;offset\+=400\)/);
+ assert.match(source,/for\(let offset=0;offset<keys\.length;offset\+=D1_LOOKUP_CHUNK\)/);
+ const chunk=Number(source.match(/const D1_LOOKUP_CHUNK=(\d+);/)?.[1]);assert(chunk>0&&chunk<=100,'lookup chunks stay within the D1 100-variable limit');
  const start=source.indexOf('export async function readPortfolioQuotes(');
  const end=source.indexOf('export async function canonicalPortfolioAsset(',start);
  const body=source.slice(start,end);
