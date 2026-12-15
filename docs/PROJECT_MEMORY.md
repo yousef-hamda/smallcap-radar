@@ -1,7 +1,9 @@
 # Project memory — Small-Cap Radar
 
-## December 15 portfolio save fix (local; not deployed)
+## December 15 portfolio save fix (deployed)
 
+- **Release:** commit `b33ef83`, Railway deployment `3b41c6ee-6b1d-4c3f-9c7d-a8f8230a0591` (`SUCCESS`). Read-only live checks returned 200; a live save with six or more symbols was not tested.
+- **Deploy caution:** this folder's Railway CLI link points to the Postgres service. Always pass the app service explicitly: `railway up -s smallcap-radar`.
 - **Symptom:** adding a trade showed `D1_ERROR: too many SQL variables at offset 261: SQLITE_ERROR`.
 - **Cause:** D1 allows 100 bound variables per statement. `snapshotMap` in `lib/portfolio-storage.ts` looks up 19 deep-cache keys per symbol in chunks of 400, so 5 distinct symbols (95 keys) worked and the 6th (114) failed. Offset 261 is the 101st `?` of that query. Sold-out symbols count too, because the lookup uses every symbol in the ledger.
 - **Side effect:** the lookup ran after the trade was committed, so the error appeared although the trade was saved. Retrying could create duplicate trades. Loading the portfolio failed for the same reason. Duplicates must be reviewed by the owner; nothing deletes them automatically.
