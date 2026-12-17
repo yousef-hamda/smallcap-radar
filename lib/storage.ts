@@ -291,7 +291,12 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
  const fallback=finished?null:await d.prepare("SELECT * FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1").first();
  const pinned=options.runId?await d.prepare("SELECT * FROM strategy_runs WHERE id=? AND status IN ('complete','partial') AND (stage>=13 OR source='import')").bind(options.runId).first():null;
  if(options.runId&&!pinned)throw Object.assign(Error('جولة التقييم المطلوبة غير متاحة كنسخة مكتملة.'),{status:409});
- const latest=pinned||finished||fallback||running;
+ // Keep showing the last published ratings while a newer finished scan is still
+ // being rated for the first time. Its own date is displayed, so older data is
+ // never called new. A published release that changed still refuses reads.
+ const neverPublished=!pinned&&finished&&!await d.prepare('SELECT 1 FROM opportunity_rank_versions WHERE run_id=?').bind(finished.id).first();
+ const published=neverPublished?await d.prepare("SELECT r.* FROM strategy_runs r JOIN opportunity_rank_versions v ON v.run_id=r.id LEFT JOIN opportunity_rating_versions rv ON rv.run_id=r.id WHERE r.status IN ('complete','partial') AND r.stage>=13 AND r.source LIKE '%· full' AND v.rubric_hash=? AND v.revision=COALESCE(rv.revision,0) ORDER BY r.updated_at DESC,r.created_at DESC LIMIT 1").bind(opportunitySpecHash()).first():null;
+ const latest=pinned||published||finished||fallback||running;
  const currentData=!!latest&&latest.strategy_hash===currentHash();
  const strategy=options.strategy==='favorites'?'favorites':'opportunity';
  // A completed scan can predate the strategy run hash while every saved row

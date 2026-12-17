@@ -1644,3 +1644,20 @@ test('a scheduler tick that never finishes stops blocking later ticks after five
   const later=await tick();assert.equal(later.status,503);assert.equal((await later.json()).error,'second tick ran');
  }finally{Date.now=realNow;runtimeEnv.DB.prepare=originalPrepare;}
 });
+
+test('a new scan neither freezes the finished scan ratings nor hides the last published list',async()=>{
+ const ids=['overlap-published','overlap-finished','overlap-active'],at=second=>`9999-12-31T23:58:0${second}.000Z`,hold=Date.now()+60*60_000;
+ const run=(id,second,status,stage,lease=0)=>db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,processed,stage,strategy_hash,lease_until) VALUES(?,?,?,?,'Bulk Quotes/Overlap · full',1,1,?,?,?)").bind(id,at(second),at(second),status,stage,currentHash(),lease).run();
+ const row=id=>db().prepare('INSERT INTO fundamental_snapshots(id,run_id,symbol,as_of,payload,evaluation) VALUES(?,?,?,?,?,?)').bind(`${id}-row`,id,'OVERLAP','2026-12-01',JSON.stringify({symbol:'OVERLAP',name:'Overlap',securityType:'common',listingStatus:'current',price:10,asOf:'2026-12-01T00:00:00.000Z'}),'{}').run();
+ try{
+  // Earlier tests leave far-future scans behind; this one needs to own the newest.
+  await db().prepare("UPDATE strategy_runs SET created_at='2000-01-01T00:00:00.000Z',updated_at='2000-01-01T00:00:00.000Z' WHERE updated_at>='9999'").run();
+  await run(ids[0],1,'complete',13);await row(ids[0]);await finishEvaluation(ids[0]);
+  await run(ids[1],2,'partial',13);await row(ids[1]);await run(ids[2],3,'running',11,hold);
+  invalidateStateCache();assert.equal((await readState({limit:1})).dataRun.id,ids[0],'the published list stays available');
+  let ticks=0,result;do{result=await scheduledScanTick();}while(!result.evaluationRepair?.done&&ticks++<20);
+  assert.equal(result.evaluationRepair.runId,ids[1]);assert.equal(result.evaluationRepair.done,true,'ratings finish while another scan is active');
+  invalidateStateCache();assert.equal((await readState({limit:1})).dataRun.id,ids[1]);
+  const next=await scheduledScanTick();assert.deepEqual([next.busy,next.run.id],[true,ids[2]],'the active scan continues afterwards');
+ }finally{for(const id of ids){await db().prepare('DELETE FROM fundamental_snapshots WHERE run_id=?').bind(id).run();await db().prepare('DELETE FROM opportunity_rank_versions WHERE run_id=?').bind(id).run();await db().prepare('DELETE FROM strategy_runs WHERE id=?').bind(id).run();}invalidateStateCache();}
+});
