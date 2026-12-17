@@ -1,6 +1,7 @@
 import {scanCapacityPaused} from './scan-capacity';
 import {reconcileAcquisitionDirectory} from './directory-reconcile';
-import {publishDirectoryRatings} from './directory-rating';
+import {advanceDirectoryPublication} from './directory-rating';
+import {abandonQuoteRefresh,directoryRatingId,finishedQuotesTooStale,refreshStaleQuotes} from './quote-refresh';
 import { currentHash, db, ensureSchema, insertSnapshot, log } from './storage';
 import { companySnapshot, consumeProviderIssues, enrichSnapshotsWithSecOpportunity, historicalMarketData, HistoricalSessionsUnavailableError, quickSymbols, universe,yahooBulkQuotes } from './providers';
 import { fetchBulkFundamentals, fetchCompanyFactsFallback, needsCompanyFacts, preliminarySnapshot, type BulkFundamentals } from './bulk';
@@ -173,13 +174,22 @@ export async function processScanBatch(runId: string) {
     return {run:publicRun(await database.prepare('SELECT * FROM strategy_runs WHERE id=?').bind(run.id).first()),done:false};
   }
 
-  if(!String(run.source).includes('quick')&&(run.stage===1||run.universe==='paged-v2')&&run.stage<13){
+  // Only after the quote stage: an early list built before it would repeat the
+  // previous run's prices under a new date.
+  if(!String(run.source).includes('quick')&&run.universe==='paged-v2'&&run.stage>=4&&run.stage<13){
+    const unchanged=async(extra:Record<string,unknown>)=>{await database.prepare('UPDATE strategy_runs SET lease_until=0 WHERE id=?').bind(run.id).run();return {run:publicRun(run),done:false,...extra};};
+    let capturedAt:string|undefined;
     try{
-      const ratingPublication=await publishDirectoryRatings(run,universePageSize(run));
-      if(!ratingPublication.done){await database.prepare('UPDATE strategy_runs SET lease_until=0 WHERE id=?').bind(run.id).run();return {run:publicRun(run),done:false,ratingPublication};}
+      const started=Date.now(),quoteRefresh=await refreshStaleQuotes(run,universePageSize(run));
+      if(!quoteRefresh.done||Date.now()-started>10_000)return unchanged({quoteRefresh:quoteRefresh.state});
+      capturedAt=quoteRefresh.state?.capturedAt;
     }catch(error){
-      return failDirectoryCheckpoint(run,initialQueue,error);
+      // Missing quote pages cannot be refreshed; the saved quotes keep their dates.
+      await abandonQuoteRefresh(run.id);
+      await log(run.id,'quotes',`Quote refresh failed: ${error instanceof Error?error.message:'unknown error'}`);
     }
+    const started=Date.now(),ratingPublication=await advanceDirectoryPublication(run,universePageSize(run),capturedAt);
+    if(!ratingPublication.done||Date.now()-started>10_000)return unchanged({ratingPublication});
   }
 
   if(run.stage===1){
@@ -331,7 +341,10 @@ export async function processScanBatch(runId: string) {
   }
 
   if (!isQuick && run.stage === 9) {
-    const rows = (await database.prepare('SELECT cik,payload FROM bulk_fundamentals WHERE run_id=?').bind(run.id).all()).results as any[];
+    // Read only this batch's issuers. Loading every saved issuer on each of ~40
+    // ticks parsed the whole table again each time.
+    const batchCiks=[...new Set<number>(companies.slice(run.offset,run.offset+SCORE_BATCH_SIZE).map((company:any)=>Number(company.cik)).filter((cik:number)=>Number.isSafeInteger(cik)&&cik>0))],rows:any[]=[];
+    for(let index=0;index<batchCiks.length;index+=90){const ciks=batchCiks.slice(index,index+90);rows.push(...(await database.prepare(`SELECT cik,payload FROM bulk_fundamentals WHERE run_id=? AND cik IN (${ciks.map(()=>'?').join(',')})`).bind(run.id,...ciks).all()).results as any[]);}
     const facts = new Map<number, BulkFundamentals>(),corruptCiks:number[]=[];
     for(const row of rows){const cik=Number(row.cik),parsed=parseStoredBulkFundamentals(cik,row.payload);if(parsed)facts.set(cik,parsed);else corruptCiks.push(cik);}
     if(corruptCiks.length){
@@ -493,22 +506,21 @@ export async function processScanBatch(runId: string) {
     const totalFailed = retrying?Math.max(0,Number(run.failed||0)-(entries.length-historyFailed)):Number(run.failed||0)+historyFailed;
     if(done){
       await database.batch(writes);
-      const savedRows=(await database.prepare('SELECT symbol,payload FROM fundamental_snapshots WHERE run_id=?').bind(run.id).all()).results as any[];
+      const savedRows=(await database.prepare("SELECT symbol,json_extract(payload,'$.cik') AS cik FROM fundamental_snapshots WHERE run_id=?").bind(run.id).all()).results as any[];
       const historyUniverse:any[]=[];
       for(let page=0;page<Math.ceil(run.total/universePageSize(run));page++)historyUniverse.push(...await universePage(run.id,'history',page));
       const companyBySymbol = new Map<string, any>(historyUniverse.map((company:any)=>[company.ticker,company]));
       const researchByCik = new Map<number, { cik: number; ticker: string; tickers: string[] }>();
       let researchListingCount = 0;
       for (const row of savedRows) {
-        const snapshot = JSON.parse(row.payload);
+        const cik = Number(row.cik);
         const company = companyBySymbol.get(row.symbol);
-        const issuerLinkedListing = Number.isSafeInteger(Number(snapshot.cik)) && Number(snapshot.cik) > 0;
+        const issuerLinkedListing = Number.isSafeInteger(cik) && cik > 0;
         // Attempt issuer-level financial acquisition before market-data safety
         // screening. Missing quotes/capitalization and low liquidity should
         // block ranking, not silently suppress filing research.
         if (!issuerLinkedListing || !company) continue;
         researchListingCount++;
-        const cik = Number(snapshot.cik);
         const issuer: { cik: number; ticker: string; tickers: string[] } = researchByCik.get(cik) ?? { cik, ticker: company.ticker, tickers: [] };
         issuer.tickers.push(company.ticker);
         researchByCik.set(cik, issuer);
@@ -575,8 +587,11 @@ export async function processScanBatch(runId: string) {
     const offset=retrying?run.offset:run.offset+jobs.length;
     const done=offset>=run.total&&remaining.length===0;
     const totalFailed=Number(run.failed||0)+terminalFailed;
-    const nextError=done?(totalFailed?`تعذّر استكمال بعض بيانات SEC/المسح (${totalFailed})؛ راجع تغطية الشركات والمزودات.`:null):run.error;
-    writes.push(database.prepare('UPDATE strategy_runs SET offset=?,processed=?,stage=?,status=?,failed=?,sec_requests=COALESCE(sec_requests,0)+?,sec_success=COALESCE(sec_success,0)+?,sec_failed=COALESCE(sec_failed,0)+?,error=?,updated_at=?,lease_until=0,retry_queue=? WHERE id=?').bind(offset,offset,done?13:11,done?(totalFailed?'partial':'complete'):'running',totalFailed,requests,success,failed,nextError,new Date().toISOString(),JSON.stringify(remaining),run.id));
+    // A list whose quote provider stayed down must not replace a fresher one.
+    const heldBack=done?await finishedQuotesTooStale(run):null;
+    if(heldBack)await log(run.id,'quotes',`Scan not published: ${Math.round(heldBack.share*100)}% of ${heldBack.listings} common listings have a recent price.`);
+    const nextError=heldBack?'لم تُنشر نتائج هذا الفحص لأن أسعار معظم الأسهم قديمة ومصدر الأسعار متعطل؛ بقيت القائمة السابقة بتاريخها.':done?(totalFailed?`تعذّر استكمال بعض بيانات SEC/المسح (${totalFailed})؛ راجع تغطية الشركات والمزودات.`:null):run.error;
+    writes.push(database.prepare('UPDATE strategy_runs SET offset=?,processed=?,stage=?,status=?,failed=?,sec_requests=COALESCE(sec_requests,0)+?,sec_success=COALESCE(sec_success,0)+?,sec_failed=COALESCE(sec_failed,0)+?,error=?,updated_at=?,lease_until=0,retry_queue=? WHERE id=?').bind(offset,offset,done&&!heldBack?13:11,heldBack?'failed':done?(totalFailed?'partial':'complete'):'running',totalFailed,requests,success,failed,nextError,new Date().toISOString(),JSON.stringify(remaining),run.id));
     await database.batch(writes);
     run=await database.prepare('SELECT * FROM strategy_runs WHERE id=?').bind(run.id).first();
     return {run:publicRun(run),done};
@@ -620,6 +635,6 @@ async function failDirectoryCheckpoint(run:any,initialQueue:any[],error:unknown)
  const database=db();
  const attempt=Number(initialQueue[0]?.attempt||0)+1,message=error instanceof Error?error.message:'Directory checkpoint failed';
  await database.prepare('UPDATE strategy_runs SET status=?,error=?,retry_queue=?,lease_until=0,updated_at=? WHERE id=?').bind(attempt>=3?'failed':'running',message,attempt>=3?'[]':JSON.stringify([{stage:1,phase:'directory-ratings',attempt}]),new Date().toISOString(),run.id).run();
- if(attempt>=3)await database.prepare("UPDATE strategy_runs SET status='failed',error=?,lease_until=0 WHERE id=? AND status='running'").bind(message,`${run.id}:ratings-v3`).run();
+ if(attempt>=3)await database.prepare("UPDATE strategy_runs SET status='failed',error=?,lease_until=0 WHERE id=? AND status='running'").bind(message,directoryRatingId(run.id)).run();
  return {run:publicRun(await database.prepare('SELECT * FROM strategy_runs WHERE id=?').bind(run.id).first()),done:attempt>=3};
 }
