@@ -1,5 +1,6 @@
 import {env} from 'cloudflare:workers';
 import type {Snapshot} from './engine';
+import {planScanRetention,type ScanRun} from './scan-retention';
 
 const db=()=>{const value=(env as any).DB;if(!value)throw Error('Archive database unavailable');return value;};
 let ready:Promise<unknown>|undefined;
@@ -53,6 +54,29 @@ async function compactHistoricalSummaries(limit:number) {
  if(rows.length)updates.push(db().prepare('INSERT OR REPLACE INTO raw_cache(key,source,retrieved_at,payload) VALUES(?,?,?,?)').bind(key,'lossless archive summary migration',new Date().toISOString(),rows.at(-1).id));
  if(updates.length)await db().batch(updates);return {compacted:updates.length-(rows.length?1:0),more:rows.length===limit};
 }
+/** Off unless RADAR_SCAN_RETENTION=on. Scans leave every reader at once by their
+ * status, then their rows go in bounded batches that resume after a restart. A
+ * stock missing from the newest scan keeps its old rows: portfolios, favorites
+ * and company pages may have no other record of it. */
+export async function pruneOldScans(limit=200){
+ if((env as any).RADAR_SCAN_RETENTION!=='on')return {prunedRows:0,more:false};
+ const d=db(),runs=(await d.prepare('SELECT id,created_at AS createdAt,updated_at AS updatedAt,status,stage,source FROM strategy_runs').all()).results as ScanRun[];
+ const plan=planScanRetention(runs);if(!plan.newest||plan.remove.includes(plan.newest))return {prunedRows:0,more:false};
+ if(plan.remove.length)await d.prepare("UPDATE strategy_runs SET status='pruning' WHERE id IN (SELECT value FROM json_each(?))").bind(JSON.stringify(plan.remove)).run();
+ const pending=[...runs.filter(run=>run.status==='pruning').map(run=>run.id),...plan.remove],runId=pending[0];
+ if(!runId)return {prunedRows:0,more:false};
+ const size=Math.max(1,Math.min(500,Math.floor(Number.isFinite(limit)?limit:200)));
+ const ids=((await d.prepare('SELECT s.id FROM fundamental_snapshots s WHERE s.run_id=? AND EXISTS(SELECT 1 FROM fundamental_snapshots k WHERE k.run_id=? AND k.symbol=s.symbol) LIMIT ?').bind(runId,plan.newest,size).all()).results as any[]).map(row=>row.id);
+ const list=JSON.stringify(ids),writes=ids.length?[
+  d.prepare('DELETE FROM snapshot_archives WHERE id IN (SELECT value FROM json_each(?))').bind(list),
+  d.prepare('DELETE FROM fundamental_snapshots WHERE id IN (SELECT value FROM json_each(?))').bind(list),
+ ]:[];
+ const done=ids.length<size;
+ if(done)writes.push(...['opportunity_rankings','opportunity_rank_versions','opportunity_rank_projection_versions','opportunity_run_aggregates','opportunity_evaluation_jobs','opportunity_rating_versions'].map(table=>d.prepare(`DELETE FROM ${table} WHERE run_id=?`).bind(runId)),
+  d.prepare("UPDATE strategy_runs SET status='pruned' WHERE id=?").bind(runId));
+ await d.batch(writes);
+ return {prunedRows:ids.length,more:!done||pending.length>1};
+}
 export async function maintainHistoricalStorage(limit=50){
  await schema();const boundedLimit=Number.isFinite(limit)?Math.max(1,Math.min(100,Math.floor(limit))):50,d=db(),cursorKey='maintenance:archive-candidate-v1',cleanupKey='maintenance:terminal-cache-cleanup-v2';
  const protectedRun=await d.prepare("SELECT id,updated_at FROM strategy_runs WHERE status IN ('complete','partial') AND stage>=13 AND source LIKE '%· full' ORDER BY updated_at DESC,created_at DESC LIMIT 1").first() as any;
@@ -98,7 +122,7 @@ export async function maintainHistoricalStorage(limit=50){
   if(state.exhausted)state.completedAt=Date.now();
   await d.prepare('INSERT OR REPLACE INTO raw_cache(key,source,retrieved_at,payload) VALUES(?,?,?,?)').bind(cursorKey,'historical archive keyset checkpoint',new Date().toISOString(),JSON.stringify(state)).run();
  }
- const summaries=await compactHistoricalSummaries(boundedLimit);
+ const summaries=await compactHistoricalSummaries(boundedLimit),retention=await pruneOldScans(boundedLimit*8);
  const diagnosticLimit=Math.min(10,boundedLimit),retentionCutoff=new Date(Date.now()-90*24*60*60_000).toISOString();
  const oldDiagnostics=(await d.prepare('SELECT rowid AS rowId FROM diag WHERE created_at<? ORDER BY created_at,rowid LIMIT ?').bind(retentionCutoff,diagnosticLimit).all()).results as any[];
  if(oldDiagnostics.length)await d.batch(oldDiagnostics.map(row=>d.prepare('DELETE FROM diag WHERE rowid=?').bind(row.rowId)));
@@ -110,5 +134,5 @@ export async function maintainHistoricalStorage(limit=50){
  ].filter(Boolean);
  if(peerCleanup.length)await d.batch(peerCleanup);
  const peerRowsPruned=Math.min(peerCandidates.length,peerCleanupLimit)+Math.min(peerObservations.length,peerCleanupLimit)+Math.min(issuerCounts.length,peerCleanupLimit);
- return {archived:candidates.length,compacted:summaries.compacted,cleaned,diagnosticsPruned:oldDiagnostics.length,peerRowsPruned,more:!cleanupDone||!state.exhausted||summaries.more||oldDiagnostics.length===diagnosticLimit||peerCandidates.length>peerCleanupLimit||peerObservations.length>peerCleanupLimit||issuerCounts.length>peerCleanupLimit};
+ return {archived:candidates.length,compacted:summaries.compacted,cleaned,diagnosticsPruned:oldDiagnostics.length,peerRowsPruned,scanRowsPruned:retention.prunedRows,more:retention.more||!cleanupDone||!state.exhausted||summaries.more||oldDiagnostics.length===diagnosticLimit||peerCandidates.length>peerCleanupLimit||peerObservations.length>peerCleanupLimit||issuerCounts.length>peerCleanupLimit};
 }

@@ -193,12 +193,15 @@ export function isOpportunityIdentityEvidenceValid(provenance:Provenance,asOf:st
 export function evaluateOpportunity(
   snapshot: Snapshot,
   evidence: OpportunityEvidenceSet = {},
-  options: { horizonMonths?: number; riskTolerance?: OpportunityRiskTolerance } = {},
+  options: { horizonMonths?: number; riskTolerance?: OpportunityRiskTolerance; replayTrace?: boolean } = {},
 ): OpportunityEvaluation {
   const horizonMonths = Number.isInteger(options.horizonMonths) && (options.horizonMonths ?? 0) > 0
     ? Math.min(options.horizonMonths!, 120)
     : OPPORTUNITY_SPEC.defaultHorizonMonths;
   const riskTolerance = options.riskTolerance ?? OPPORTUNITY_SPEC.defaultRiskTolerance;
+  // Saved ratings omit the audit trace: it repeats saved inputs and is several
+  // times larger than the rating. Rebuild it with replayOpportunityEvaluation.
+  const replayTrace = options.replayTrace === true;
   const checks: OpportunityEvaluation['checks'] = [];
   const add = (id: string, status: Status, explanation: string, role: 'eligibility' | 'evidence' = 'eligibility') => checks.push({ id, status, role, explanation });
 
@@ -239,7 +242,7 @@ export function evaluateOpportunity(
   const integrityFindings = financialIntegrityFindings(snapshot);
   if (integrityFindings.length) add('financial-integrity', 'UNKNOWN', integrityFindings.join('; '), 'evidence');
 
-  const models = proxyOpportunityEvidence(snapshot, horizonMonths);
+  const models = proxyOpportunityEvidence(snapshot, horizonMonths, {replayTrace});
   let evidencedWeight = 0;
   const factors = OPPORTUNITY_SPEC.factors.map(spec => {
     const supplied = evidence[spec.id];
@@ -337,6 +340,7 @@ export function evaluateOpportunity(
         : 'Visible for research, but one or more material factors or the evidence-coverage threshold is incomplete.';
 
   const thesis=buildOpportunityThesis(snapshot,horizonMonths);
+  if(!replayTrace)delete thesis.valuation.replayContext;
   const materialReviewedCatalyst = hasMaterialReviewedCatalyst(factors.find(factor => factor.id === 'catalysts'), snapshot.asOf, horizonMonths);
   const financingSource = snapshot.provenance.deathSpiral;
   const sourcedFinancingLevel = financingSource?.tag?.match(/(?:^|;)\s*financing-risk-v2;\s*(clean|mild|elevated|severe)(?:;|$)/)?.[1];

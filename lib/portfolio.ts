@@ -14,6 +14,8 @@ export type PortfolioTransaction = {
   createdAt: string;
   updatedAt: string;
   note?: string;
+  /** Shekels per dollar on the trade date; null when no source had a rate. */
+  usdIls?: { rate: number; rateDate: string; source: string } | null;
   metadata?: {
     exchange?: string;
     sector?: string;

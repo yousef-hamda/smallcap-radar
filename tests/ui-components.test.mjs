@@ -638,3 +638,13 @@ test('portfolio CSV export neutralizes spreadsheet formulas in text cells',async
  assert.equal(portfolioCsvCell('plain "quoted" note'), `"plain ""quoted"" note"`);
  assert.equal(portfolioCsvCell(-12.5), `"-12.5"`);
 });
+
+test('portfolio purchase totals add fees, skip sales and never hide a missing shekel rate',async()=>{
+ const {purchaseTotals}=await vite.ssrLoadModule('/app/portfolio-view.tsx');
+ const trade=(side,quantity,price,fees,rate)=>({side,quantity,price,fees,usdIls:rate?{rate,rateDate:'2026-09-01',source:'test'}:null});
+ assert.deepEqual(purchaseTotals([trade('buy',10,10,2,3),trade('buy',1,100,0,4),trade('sell',5,20,1,3)]),{count:2,usd:202,ils:706,missing:0});
+ assert.deepEqual(purchaseTotals([trade('buy',1,100,0,4),trade('buy',1,50,0,0)]),{count:2,usd:150,ils:400,missing:1});
+ assert.deepEqual(purchaseTotals([]),{count:0,usd:0,ils:0,missing:0});
+ const source=await readFile(path.join(root,'app/portfolio-view.tsx'),'utf8');
+ assert.match(source,/totals\.missing \? `مبلغ الشيكل لا يشمل/);assert.match(source,/aria-label="تحديث أسعار المراكز المفتوحة"/);assert.match(source,/السعر الآن/);
+});

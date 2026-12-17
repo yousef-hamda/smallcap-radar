@@ -31,7 +31,17 @@ export function peerContext(snapshot:Snapshot,universe:PeerObservation[]):Opport
  if(!own)gaps.push('Comparable sourced industrial annual revenue, gross profit and SEC SIC are unavailable.');
  if(peers.length<5)gaps.push('At least five distinct issuers with the same SEC SIC, comparable fiscal period and revenue within 0.25–4 times are required.');
  const grade=own&&peers.length>=5?Math.round(peers.reduce((sum,peer)=>sum+(own.grossMargin>peer.grossMargin?1:own.grossMargin===peer.grossMargin?.5:0),0)/peers.length*1000)/100:null;
- return {version:'sec-sic-size-period-v1',asOf:snapshot.asOf,method:'Annual gross-margin percentile against up to 20 distinct SEC-SIC issuers selected by revenue distance; industry peers are not claimed direct competitors or evidence of a moat.',grade,peers:peers.map(peer=>{const compact={...peer};delete compact.replayContext;return compact;}),gaps};
+ return {version:'sec-sic-size-period-v1',asOf:snapshot.asOf,method:'Annual gross-margin percentile against up to 20 distinct SEC-SIC issuers selected by revenue distance; industry peers are not claimed direct competitors or evidence of a moat.',grade,peers:peers.map(compactPeerObservation),gaps};
+}
+/** The audit trace is derivable from the peer's own saved snapshot. */
+export function compactPeerObservation(peer:PeerObservation):PeerObservation{const compact={...peer};delete compact.replayContext;return compact;}
+/** Every raw listing of each issuer that qualifies before the 20-peer cap. Raw
+ * alternates stay so a replay can apply the duplicate-conflict rule itself. */
+export function peerReplayCohort(snapshot:Snapshot,observations:PeerObservation[]):PeerObservation[]{
+ const own=peerObservation(snapshot);if(!own)return [];
+ const matched=new Set(observations.filter(peer=>peer.cik!==own.cik&&peer.sic===own.sic&&peer.revenue>=own.revenue/4&&peer.revenue<=own.revenue*4
+  &&Math.abs(Date.parse(peer.end)-Date.parse(own.end))<=45*864e5).map(peer=>peer.cik));
+ return observations.filter(peer=>matched.has(peer.cik)).sort((a,b)=>a.cik-b.cik||(a.symbol<b.symbol?-1:a.symbol>b.symbol?1:0));
 }
 export function uniqueIssuerPeers(observations:PeerObservation[]) {
  const byCik=new Map<number,PeerObservation[]>();

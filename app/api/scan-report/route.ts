@@ -13,7 +13,7 @@ export async function GET(req:Request){
   const strategy='opportunity';
   await ensureSchema();const database=db();
   const run=await database.prepare('SELECT id,status,stage,source,created_at,updated_at,failed,error FROM strategy_runs WHERE id=?').bind(runId).first();
-  if(!run)return json({error:'الجولة غير موجودة'},404);
+  if(!run||['pruning','pruned'].includes(String(run.status)))return json({error:'الجولة غير موجودة'},404);
   await ensureRunEvaluations(runId);
   const published=['complete','partial'].includes(String(run.status))&&(Number(run.stage)>=13||run.source==='import');
   const current=await readState({strategy:'opportunity',opportunityState:'all',limit,offset,...(published?{runId,releaseToken:params.get('release')||undefined}:{})});

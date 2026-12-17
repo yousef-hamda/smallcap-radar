@@ -52,8 +52,8 @@ type Component = { name: string; weight: number; grade: number | null; keys: str
 
 /** Fixed component denominators: missing observations earn zero, never a positive prior.
  * These are model estimates, not assertions of fair value, a moat, or reviewed governance. */
-export function proxyOpportunityEvidence(snapshot: Snapshot,horizonMonths:number=OPPORTUNITY_SPEC.defaultHorizonMonths): OpportunityEvidenceSet {
-  return buildProxyOpportunityEvidence(snapshot,horizonMonths);
+export function proxyOpportunityEvidence(snapshot: Snapshot,horizonMonths:number=OPPORTUNITY_SPEC.defaultHorizonMonths,{replayTrace=true}:{replayTrace?:boolean}={}): OpportunityEvidenceSet {
+  return buildProxyOpportunityEvidence(snapshot,horizonMonths,undefined,replayTrace);
 }
 
 /** Read-only component availability diagnostics. This calls the same proxy
@@ -65,7 +65,7 @@ export function auditOpportunityAvailability(snapshot: Snapshot,horizonMonths:nu
   return {schemaVersion:'opportunity-component-availability-v1',scoreNeutral:true,horizonMonths,factors};
 }
 
-function buildProxyOpportunityEvidence(snapshot: Snapshot,horizonMonths:number=OPPORTUNITY_SPEC.defaultHorizonMonths,availability?:OpportunityAvailabilityReport['factors']): OpportunityEvidenceSet {
+function buildProxyOpportunityEvidence(snapshot: Snapshot,horizonMonths:number=OPPORTUNITY_SPEC.defaultHorizonMonths,availability?:OpportunityAvailabilityReport['factors'],replayTrace=true): OpportunityEvidenceSet {
   if(snapshot.listingStatus==='not-confirmed-current')snapshot={...snapshot,provenance:{},peerContext:undefined,opportunityResearch:undefined};
   const output: OpportunityEvidenceSet = {};
   const ownPeer=peerObservation(snapshot);
@@ -179,7 +179,7 @@ function buildProxyOpportunityEvidence(snapshot: Snapshot,horizonMonths:number=O
       ?component('fcf-yield',15,['fcfYield'],value=>clamp(value*100))
       :component('fcf-yield-from-margin-and-sales-multiple',15,['fcf','revenue','ps'],(fcf,sales,ps)=>sales>0&&ps>0?clamp(fcf/sales/ps*100):0),
   ]);
-  if(output.valuation?.calculation)output.valuation.calculation.replayContext={
+  if(replayTrace&&output.valuation?.calculation)output.valuation.calculation.replayContext={
     schemaVersion:'opportunity-valuation-factor-replay-v1',
     valuation:thesis.valuation.replayContext,
     intrinsicPolicy:thesis.valuation.assumptions,
@@ -225,7 +225,7 @@ function buildProxyOpportunityEvidence(snapshot: Snapshot,horizonMonths:number=O
     component('margin-trend', 30, ['operatingMarginTrend'], value => value > 0 ? clamp(value * 100) : 0),
     component('growth', 20, ['revenueGrowth'], value => clamp(value * 25)),
   ]);
-  if(output.competitivePosition?.calculation)output.competitivePosition.calculation.replayContext={
+  if(replayTrace&&output.competitivePosition?.calculation)output.competitivePosition.calculation.replayContext={
     schemaVersion:'opportunity-competitive-position-replay-v1',
     cutoff:snapshot.asOf,
     issuer:{symbol:snapshot.symbol,cik:snapshot.cik??null,securityType:snapshot.securityType??null,listingStatus:snapshot.listingStatus??null,industryModel:snapshot.opportunityResearch?.financialStrength?.industryModel??null,earningsConflicts:[...(snapshot.opportunityResearch?.earnings?.conflicts??[])],annual:[...(snapshot.opportunityResearch?.earnings?.annual??[])],quarterly:[...(snapshot.opportunityResearch?.earnings?.quarterly??[])]},
@@ -234,13 +234,14 @@ function buildProxyOpportunityEvidence(snapshot: Snapshot,horizonMonths:number=O
     peerCandidateSet:{complete:completePeerCandidates!==undefined,candidates:completePeerCandidates??snapshot.peerContext?.peers??[]},
     policy:{version:'sec-sic-size-period-v1',maximumPeers:20,minimumPeers:5,revenueRatioMinimum:.25,revenueRatioMaximum:4,maximumFiscalEndDistanceDays:45,equalMarginCredit:.5,percentileScale:10},
   };
-  if(output.competitivePosition){
+  if(replayTrace&&output.competitivePosition){
     const peerReplaySources=[...(ownPeer?.sources??[]),...(completePeerCandidates??peerCandidates).flatMap(peer=>[
       ...peer.sources,...(peer.replayContext?.issuer.annual??[]).flatMap(period=>[period.metrics.revenue?.source,period.metrics.grossProfit?.source].filter((source):source is Provenance=>!!source)),
     ])];
     output.competitivePosition.sources=[...new Map([...output.competitivePosition.sources,...peerReplaySources].map(source=>[JSON.stringify(source),source] as const)).values()];
   }
   if(output.competitivePosition&&validatedPeerContext?.grade!=null&&output.competitivePosition.calculation?.inputs.some(item=>item.name==='industry-peer-gross-margin:grade'&&typeof item.value==='number')){
+    if(!replayTrace)output.competitivePosition.sources.push(...(ownPeer?.sources??[]),...validatedPeerContext.peers.flatMap(peer=>peer.sources));
     output.competitivePosition.calculation?.inputs.push(...(ownPeer?[{name:"issuer:annual-gross-margin",value:ownPeer.grossMargin,unit:"ratio"}]:[]),...validatedPeerContext.peers.map(peer=>({name:'peer:'+peer.symbol+':gross-margin',value:peer.grossMargin,unit:'ratio'})));
   }
   const financingSource = snapshot.provenance?.deathSpiral;

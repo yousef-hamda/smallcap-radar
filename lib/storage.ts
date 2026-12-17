@@ -8,7 +8,7 @@ import {evaluateOpportunityDossier,opportunityDossierFromSnapshot} from './oppor
 
 import {OPPORTUNITY_SPEC,opportunitySpecHash} from './opportunity-spec';
 import {secUserAgentCacheVersion} from './sec-user-agent';
-import {peerObservation,peerContext,uniqueIssuerPeers,type PeerObservation} from './opportunity-peers';
+import {peerObservation,peerContext,uniqueIssuerPeers,compactPeerObservation,type PeerObservation} from './opportunity-peers';
 import {alignSnapshotFinancials} from './financial-integrity';
 export const db=()=>{const d=(env as any).DB;if(!d)throw Error('قاعدة البيانات غير متاحة');return d;};
 let schemaPromise:Promise<void>|null=null;
@@ -486,7 +486,7 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
    const observations:PeerObservation[]=[];
    for(const raw of rows){const restored=await restoreArchivedRow(raw);const observation=peerObservation(JSON.parse(restored.payload));if(observation)observations.push(observation);}
    const writes:any[]=[gate];
-   for(const observation of observations)writes.push(gated('INSERT OR REPLACE INTO opportunity_peer_candidates(run_id,generation,symbol,cik,payload) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?)',[runId,generation,observation.symbol,observation.cik,JSON.stringify(observation)]));
+   for(const observation of observations)writes.push(gated('INSERT OR REPLACE INTO opportunity_peer_candidates(run_id,generation,symbol,cik,payload) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?)',[runId,generation,observation.symbol,observation.cik,JSON.stringify(compactPeerObservation(observation))]));
    const done=rows.length<Math.min(size,98),nextCursor=done?'':String(rows.at(-1)?.symbol??cursor),nextPhase=done?'canonical':'peers';
    writes.push(checkpoint(nextPhase,nextCursor));await d.batch(writes);
   }else if(phase==='canonical'){
@@ -521,7 +521,7 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
    const peerTargets=targets.map((target,index)=>target.own?{index,own:target.own}:null).filter(Boolean) as Array<{index:number;own:PeerObservation}>;
    const peersByTarget=new Map<number,PeerObservation[]>();
    const targetJson=JSON.stringify(peerTargets.map(target=>({index:target.index,cik:target.own.cik,sic:target.own.sic,end:target.own.end,revenue:target.own.revenue})));
-   const found=(await d.prepare(`WITH target AS (SELECT json_extract(value,'$.index') AS idx,json_extract(value,'$.cik') AS cik,json_extract(value,'$.sic') AS sic,json_extract(value,'$.end') AS end,json_extract(value,'$.revenue') AS revenue FROM json_each(?)),matched_ciks AS (SELECT DISTINCT target.idx,p.cik FROM target JOIN opportunity_peer_candidates p ON p.run_id=? AND p.generation=? AND p.cik<>target.cik AND CAST(json_extract(p.payload,'$.sic') AS INTEGER)=target.sic AND CAST(json_extract(p.payload,'$.revenue') AS REAL)>=target.revenue/4 AND CAST(json_extract(p.payload,'$.revenue') AS REAL)<=target.revenue*4 AND ABS(julianday(json_extract(p.payload,'$.end'))-julianday(target.end))<=45) SELECT matched_ciks.idx,p.payload FROM matched_ciks JOIN opportunity_peer_candidates p ON p.run_id=? AND p.generation=? AND p.cik=matched_ciks.cik ORDER BY matched_ciks.idx,p.cik,p.symbol COLLATE BINARY`).bind(targetJson,runId,generation,runId,generation).all()).results as any[];
+   const found=(await d.prepare(`WITH target AS (SELECT json_extract(value,'$.index') AS idx,json_extract(value,'$.cik') AS cik,json_extract(value,'$.sic') AS sic,json_extract(value,'$.end') AS end,json_extract(value,'$.revenue') AS revenue FROM json_each(?)) SELECT target.idx,p.payload FROM target JOIN opportunity_peer_observations p ON p.run_id=? AND p.generation=? AND p.sic=target.sic AND p.cik<>target.cik AND p.revenue>=target.revenue/4 AND p.revenue<=target.revenue*4 AND ABS(julianday(p.end)-julianday(target.end))<=45 ORDER BY target.idx,p.cik`).bind(targetJson,runId,generation).all()).results as any[];
    for(const item of found){const list=peersByTarget.get(Number(item.idx))??[];list.push(JSON.parse(item.payload));peersByTarget.set(Number(item.idx),list);}
    const ciks=[...new Set(targets.map(target=>Number(target.snapshot.cik)).filter(cik=>Number.isSafeInteger(cik)&&cik>0))];
    const counts=ciks.length?(await d.prepare(`SELECT cik,listing_count AS count FROM opportunity_issuer_listing_counts WHERE run_id=? AND generation=? AND cik IN (${ciks.map(()=>'?').join(',')})`).bind(runId,generation,...ciks).all()).results as any[]:[];
@@ -533,12 +533,8 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
     if(completeListingScope&&Number.isSafeInteger(snapshot.cik)&&Number(snapshot.cik)>0)snapshot.issuerCommonListingCount=classCounts.get(Number(snapshot.cik))??0;
     snapshot.peerContext=peerContext(snapshot,peersByTarget.get(index)??[]);
     let saved:unknown;try{saved=JSON.parse(target.restored.evaluation)?.opportunity}catch{/* repair invalid JSON */}
-    const savedPeerReplay=(saved as any)?.factors?.find((factor:any)=>factor?.id==='competitivePosition')?.calculation?.replayContext;
-    const completePeerReplay=savedPeerReplay?.schemaVersion==='opportunity-competitive-position-replay-v1'&&savedPeerReplay?.peerCandidateSet?.complete===true;
-    if(!isCurrentOpportunityEvaluation(saved)||!completePeerReplay||saved.asOf!==snapshot.asOf||saved.snapshotHash!==opportunitySnapshotHash(snapshot)){
-     const peerReplayCandidates=peersByTarget.get(index)??[];
-     snapshot.peerContext=peerContext(snapshot,peerReplayCandidates);
-     const evaluation=evaluateSnapshotOpportunity({...snapshot,peerReplayCandidates});if(!isCurrentOpportunityEvaluation(evaluation))throw Error(`Invalid complete evaluation for ${target.raw.symbol}`);changed++;
+    if(!isCurrentOpportunityEvaluation(saved)||saved.asOf!==snapshot.asOf||saved.snapshotHash!==opportunitySnapshotHash(snapshot)){
+     const evaluation=evaluateSnapshotOpportunity(snapshot);if(!isCurrentOpportunityEvaluation(evaluation))throw Error(`Invalid complete evaluation for ${target.raw.symbol}`);changed++;
      const guard={runId,generation,owner,batchToken};
      if(JSON.parse(target.raw.payload).__archiveId)writes.push(...await archivedWriteStatements(target.raw.id,JSON.stringify(snapshot),JSON.stringify({opportunity:evaluation}),guard));
      else writes.push(gated('UPDATE fundamental_snapshots SET payload=?,evaluation=? WHERE id=? AND EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?)',[JSON.stringify(snapshot),JSON.stringify({opportunity:evaluation}),target.raw.id]));

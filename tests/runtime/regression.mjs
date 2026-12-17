@@ -1,6 +1,10 @@
+import {replayOpportunityEvaluation} from '../../.test-build/opportunity-dossier.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sqlite,env as runtimeEnv} from './env.mjs';
+// Portfolio reads look up the official shekel rate. Keep every test off the network.
+const boiCsv=rows=>['SERIES_CODE,BASE_CURRENCY,COUNTER_CURRENCY,DATA_TYPE,UNIT_MULT,TIME_PERIOD,OBS_VALUE',...rows.map(([date,rate])=>`RER_USD_ILS,USD,ILS,OF00,0,${date},${rate}`)].join('\n');
+const networkFetch=globalThis.fetch;globalThis.fetch=async(input,init)=>String(input?.url??input).includes('edge.boi.gov.il')?new Response(boiCsv([['2025-12-31',3.5],['2026-01-01',3.6]])):networkFetch(input,init);
 import {scanProgress} from '../../.test-build/scan-progress.mjs';
 import {visitor} from '../../.test-build/visitor.mjs';
 import {body as parseBody} from '../../.test-build/http.mjs';
@@ -458,7 +462,7 @@ test('portfolio saves trades past five symbols without exceeding the D1 100-vari
    const payload=await response.json();assert.equal(response.status,200,`trade ${index+1}: ${payload.error}`);assert.equal(payload.positions.length,index+1);
   }
   const loaded=await (await portfolioGET(new Request('https://radar.test/api/portfolio?refresh=1',{headers:{cookie}}))).json();
-  assert.equal(loaded.transactions.length,symbols.length);
+  assert.equal(loaded.transactions.length,symbols.length);assert(loaded.transactions.every(transaction=>transaction.usdIls?.rate===3.6),'every trade carries the dollar rate of its date');
   for(const [index,symbol] of symbols.entries())assert.equal(loaded.quotes[symbol].price,20+index,`${symbol} keeps its cached price from every lookup chunk`);
  }finally{await db().prepare("DELETE FROM raw_cache WHERE key LIKE 'deep:%:LIM_'").run();}
 });
@@ -1408,7 +1412,7 @@ test('evaluation repair resumes bounded phases, keeps the prior rank release, an
  let peerBindCount=0,ticks=0;const originalPrepare=runtimeEnv.DB.prepare;
  runtimeEnv.DB.prepare=sql=>{const statement=originalPrepare(sql);if(String(sql).includes("FROM json_each(?)")){const bind=statement.bind.bind(statement);statement.bind=(...values)=>{peerBindCount=values.length;return bind(...values);};}return statement;};
  try{while(!result.done&&ticks++<40){result=await advanceRunEvaluationsBatch(id,8);assert.notEqual(result.phase,'restart');}}finally{runtimeEnv.DB.prepare=originalPrepare;}
- assert.equal(peerBindCount,5,'the peer lookup binds one JSON target plus run and generation for both the matching CIK set and complete candidate rows, staying below D1’s 100-bind limit');
+ assert.equal(peerBindCount,3,'the peer lookup uses one JSON target bind plus run and generation, staying below D1’s 100-bind limit');
  assert.equal(result.done,true);assert(ticks>3,'peers, canonical, listing counts, evaluation and publication resume on separate bounded calls');
  const ranks=(await db().prepare('SELECT r.symbol,r.rank_position,r.score FROM opportunity_rankings r WHERE r.run_id=? ORDER BY r.rank_position').bind(id).all()).results;
  assert.deepEqual(ranks.map(row=>row.symbol),[...symbols].sort(),'equal scores use the existing binary symbol tie-break');
@@ -1457,7 +1461,10 @@ test('staged peer lookup matches canonical peer selection at the exact 45-day bo
  const target=persisted.find(snapshot=>snapshot.symbol==='PEER-TARGET'),storedTarget=persisted.find(snapshot=>snapshot.symbol==='PEER-TARGET');
  assert.deepEqual(storedTarget.peerContext,peerContext(target,observations),'SQL staging and the canonical in-memory peer implementation agree on source checks, issuer dedupe, nearest peers, and exact date distance');
  assert(!storedTarget.peerContext.peers.some(peer=>peer.symbol==='PEER-OUTSIDE'));assert(storedTarget.peerContext.peers.some(peer=>peer.symbol==='PEER-4'));
- const targetEvaluation=JSON.parse((await db().prepare('SELECT evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol=?').bind(id,'PEER-TARGET').first()).evaluation).opportunity,peerFactor=targetEvaluation.factors.find(item=>item.id==='competitivePosition'),peerReplay=peerFactor.calculation.replayContext;
+ const savedText=(await db().prepare('SELECT evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol=?').bind(id,'PEER-TARGET').first()).evaluation,saved=JSON.parse(savedText).opportunity;
+ assert(!savedText.includes('replayContext'),'saved ratings omit the audit trace that their saved inputs can rebuild');
+ const targetEvaluation=replayOpportunityEvaluation(target,observations),peerFactor=targetEvaluation.factors.find(item=>item.id==='competitivePosition'),peerReplay=peerFactor.calculation.replayContext;
+ assert.deepEqual([targetEvaluation.score,targetEvaluation.snapshotHash,targetEvaluation.factors.map(item=>item.score)],[saved.score,saved.snapshotHash,saved.factors.map(item=>item.score)],'the rebuilt trace belongs to the same rating');
  assert.equal(peerReplay.peerCandidateSet.complete,true);assert(peerReplay.peerCandidateSet.candidates.some(peer=>peer.symbol==='PEER-ALT'),'raw alternate listing must be retained so replay can independently apply the duplicate-conflict rule');assert(peerReplay.peerCandidateSet.candidates.some(peer=>peer.symbol==='PEER-4'));
  assert.deepEqual(replayOpportunityFactor('competitivePosition',{...peerFactor,featureValue:peerFactor.score/10}),{status:'verified',score:peerFactor.score,errors:[]});
  await db().prepare('DELETE FROM fundamental_snapshots WHERE run_id=?').bind(id).run();await db().prepare('DELETE FROM strategy_runs WHERE id=?').bind(id).run();invalidateStateCache();
@@ -1558,4 +1565,82 @@ test('archive summaries bound duplicate trace storage while restoring exact evid
  assert.equal(inlineGrade.modelInputCoveragePct,value.opportunity.modelInputCoveragePct);
  assert.deepEqual(inlineGrade.factors.map(f=>f.modelInputCoveragePct),value.opportunity.factors.map(f=>f.modelInputCoveragePct));
  assert.equal((await import('../../.test-build/opportunity-engine.mjs')).isCurrentOpportunityEvaluation(inlineGrade),true);
+});
+
+test('old scans are removed only when enabled, in batches, and keep the last record of a missing stock',async()=>{
+ const {pruneOldScans}=await import('../../.test-build/snapshot-archive.mjs');
+ const runs=[],count=async(sql,...bindings)=>Number((await db().prepare(sql).bind(...bindings).first()).n);
+ const add=async(id,days,symbols,source='Bulk Quotes/retention fixture · full')=>{
+  const at=new Date(Date.now()+30*864e5-days*864e5).toISOString();runs.push(id);
+  await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,stage,strategy_hash) VALUES(?,?,?,'complete',?,?,13,?)").bind(id,at,at,source,symbols.length,currentHash()).run();
+  for(const symbol of symbols)await insertSnapshot(id,{...base,symbol}).run();
+  await db().prepare("INSERT INTO opportunity_rankings(run_id,symbol,score,evaluation_hash,rank_position,rubric_hash) VALUES(?,?,1,'x',1,'x')").bind(id,symbols[0]).run();
+ };
+ for(let day=0;day<7;day++)await add(`retain-${day}`,day,['KEEP-A','KEEP-B','KEEP-C']);
+ await add('retain-old-week',20,['KEEP-A']);
+ await add('retain-old-week:ratings-v5',20,['KEEP-A','KEEP-B','KEEP-C','GONE-STOCK']);
+ await add('retain-backup',21,['KEEP-A'],'recovered backup');
+ const archivedId='retain-old-week:ratings-v5:KEEP-A';
+ await db().prepare("INSERT OR REPLACE INTO snapshot_archives(id,payload_gzip,evaluation_gzip,archived_at) VALUES(?,x'00',x'00','now')").bind(archivedId).run();
+ const others=await count("SELECT COUNT(*) AS n FROM strategy_runs WHERE id NOT LIKE 'retain-%'"),previous=runtimeEnv.RADAR_SCAN_RETENTION;
+ // Other fixtures share this database; hide them from the planner for this test.
+ await db().prepare("UPDATE strategy_runs SET source='import-hidden:'||source WHERE id NOT LIKE 'retain-%'").run();
+ try{
+  delete runtimeEnv.RADAR_SCAN_RETENTION;
+  assert.deepEqual(await pruneOldScans(2),{prunedRows:0,more:false},'nothing is removed unless it is switched on');
+  assert.equal(await count("SELECT COUNT(*) AS n FROM strategy_runs WHERE status LIKE 'prun%'"),0);
+  runtimeEnv.RADAR_SCAN_RETENTION='on';
+  assert.deepEqual(await pruneOldScans(2),{prunedRows:2,more:true});
+  assert.equal((await db().prepare('SELECT status FROM strategy_runs WHERE id=?').bind('retain-old-week:ratings-v5').first()).status,'pruning','readers stop offering the scan before its rows go');
+  assert.deepEqual(await pruneOldScans(2),{prunedRows:1,more:false});
+  assert.deepEqual((await db().prepare('SELECT symbol FROM fundamental_snapshots WHERE run_id=?').bind('retain-old-week:ratings-v5').all()).results.map(row=>row.symbol),['GONE-STOCK']);
+  assert.equal(await count('SELECT COUNT(*) AS n FROM snapshot_archives WHERE id=?',archivedId),0);
+  assert.equal(await count('SELECT COUNT(*) AS n FROM opportunity_rankings WHERE run_id=?','retain-old-week:ratings-v5'),0);
+  assert.equal((await db().prepare('SELECT status FROM strategy_runs WHERE id=?').bind('retain-old-week:ratings-v5').first()).status,'pruned');
+  for(const id of ['retain-0','retain-6','retain-old-week','retain-backup'])assert(await count('SELECT COUNT(*) AS n FROM fundamental_snapshots WHERE run_id=?',id)>0,id);
+  assert.deepEqual(await pruneOldScans(2),{prunedRows:0,more:false},'finished work is not repeated');
+ }finally{
+  if(previous===undefined)delete runtimeEnv.RADAR_SCAN_RETENTION;else runtimeEnv.RADAR_SCAN_RETENTION=previous;
+  await db().prepare("UPDATE strategy_runs SET source=substr(source,15) WHERE source LIKE 'import-hidden:%'").run();
+  for(const id of runs)for(const table of ['opportunity_rankings','opportunity_rating_versions','fundamental_snapshots'])await db().prepare(`DELETE FROM ${table} WHERE run_id=?`).bind(id).run();
+  await db().prepare("DELETE FROM strategy_runs WHERE id LIKE 'retain-%'").run();invalidateStateCache();
+ }
+ assert.equal(await count('SELECT COUNT(*) AS n FROM strategy_runs'),others);
+});
+
+test('shekel amounts use the official rate of each trade date and survive provider failures',async()=>{
+ const {usdIlsRates,parseBoiUsdIls}=await import('../../.test-build/usd-ils.mjs');
+ const previous=globalThis.fetch,requests=[];let failing=false;
+ const published=[['2026-08-31',2.988],['2026-09-01',3.012],['2026-11-02',3.136],['2026-12-15','']];
+ globalThis.fetch=async input=>{const url=String(input?.url??input);requests.push(url);if(failing||!url.includes('edge.boi.gov.il'))throw Error('offline');const from=new URL(url).searchParams.get('startperiod');return new Response(boiCsv(published.filter(([date])=>date>=from)));};
+ const clear=()=>db().prepare("DELETE FROM raw_cache WHERE key LIKE 'fx:usd-ils:%'").run();
+ try{
+  await clear();const now=Date.parse('2026-11-03T12:00:00Z');
+  const rates=await usdIlsRates(['2026-09-01','2026-09-06','2026-11-02'],now);
+  assert.equal(rates['2026-09-01'].rate,3.012);assert.deepEqual([rates['2026-09-06'].rate,rates['2026-09-06'].rateDate],[3.012,'2026-09-01'],'a closed day uses the last published rate before it');
+  assert.equal(rates['2026-11-02'].rate,3.136);assert.equal(requests.length,1);
+  assert.deepEqual(await usdIlsRates(['2026-09-01','2026-11-02'],now+36e5),rates['2026-09-06']?{'2026-09-01':rates['2026-09-01'],'2026-11-02':rates['2026-11-02']}:{});
+  assert.equal(requests.length,1,'known historical rates are not requested again');
+  failing=true;
+  const offline=await usdIlsRates(['2020-01-02','2026-09-01'],now+72e5);
+  assert.equal(offline['2020-01-02'],undefined,'an unknown rate stays missing instead of borrowing another date');assert.equal(offline['2026-09-01'].rate,3.012);
+  const asked=requests.length;await usdIlsRates(['2020-01-02'],now+72e5+1000);assert.equal(requests.length,asked,'a failing source is not asked again on every save');
+  assert.equal(parseBoiUsdIls('<html>blocked</html>'),null);assert.equal(parseBoiUsdIls(boiCsv([['2026-09-01',3]]).replace('USD,ILS','EUR,ILS')),null);
+  assert.deepEqual(parseBoiUsdIls(boiCsv(published))['2026-12-15'],undefined,'an empty day is not a zero rate');
+ }finally{globalThis.fetch=previous;await clear();}
+});
+
+test('a scheduler tick that never finishes stops blocking later ticks after five minutes',async()=>{
+ const env={BACKGROUND_SCAN_SECRET:'tick-secret'},realNow=Date.now,originalPrepare=runtimeEnv.DB.prepare,started=realNow();let entered;
+ const tick=()=>worker.fetch(new Request('https://radar.test/__radar-scheduled',{method:'POST',headers:{'X-Radar-Background':'tick-secret'}}),env,{waitUntil:()=>{}});
+ const reached=new Promise(resolve=>{entered=resolve});const never=new Promise(()=>{});
+ const hung={bind:()=>hung,first:()=>{entered();return never},all:()=>{entered();return never},run:()=>{entered();return never}};
+ try{
+  runtimeEnv.DB.prepare=()=>hung;void tick();await reached;
+  assert.deepEqual([(await tick()).status,(await (await tick()).json()).busy],[202,true]);
+  // The stuck tick is still pending; only time has passed.
+  runtimeEnv.DB.prepare=()=>{throw Error('second tick ran')};
+  Date.now=()=>started+6*60_000;
+  const later=await tick();assert.equal(later.status,503);assert.equal((await later.json()).error,'second tick ran');
+ }finally{Date.now=realNow;runtimeEnv.DB.prepare=originalPrepare;}
 });

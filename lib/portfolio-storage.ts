@@ -3,6 +3,7 @@ import { companyBySymbol, yahooBulkQuotes, type Company } from './providers';
 import { type Snapshot } from './engine';
 import { calculatePortfolio, type PortfolioQuote, type PortfolioTransaction } from './portfolio';
 import { secUserAgentCacheVersion } from './sec-user-agent';
+import { usdIlsRates } from './usd-ils';
 
 type PortfolioResult={transactions:PortfolioTransaction[];quotes:Record<string,PortfolioQuote>;[key:string]:unknown};
 const portfolioCache=new Map<string,{expiresAt:number;value:PortfolioResult}>();
@@ -173,14 +174,17 @@ export async function readPortfolio(owner: string, options: { forceRefresh?: boo
   if(!options.forceRefresh&&cached&&cached.expiresAt>Date.now())return cached.value;
   if(cached&&!options.forceRefresh)portfolioCache.delete(owner);
   const transactions = await readPortfolioTransactions(owner);
-  const quotes = await readPortfolioQuotes(transactions.map(transaction => transaction.symbol), options);
+  const [quotes, rates] = await Promise.all([
+    readPortfolioQuotes(transactions.map(transaction => transaction.symbol), options),
+    usdIlsRates(transactions.map(transaction => transaction.tradeDate)).catch(() => ({} as Awaited<ReturnType<typeof usdIlsRates>>)),
+  ]);
   const calculated = calculatePortfolio(transactions, quotes);
   const compactQuotes = Object.fromEntries(Object.entries(quotes).map(([symbol, quote]) => {
     const compact = { ...quote };
     delete compact.snapshot;
     return [symbol, compact];
   }));
-  const value={ transactions: [...transactions].reverse(), quotes: compactQuotes, ...calculated, asOf: new Date().toISOString() };
+  const value={ transactions: [...transactions].reverse().map(transaction => ({ ...transaction, usdIls: rates[transaction.tradeDate] ?? null })), quotes: compactQuotes, ...calculated, asOf: new Date().toISOString() };
   if(portfolioCache.size>=PORTFOLIO_CACHE_LIMIT)portfolioCache.delete(portfolioCache.keys().next().value!);
   portfolioCache.set(owner,{expiresAt:Date.now()+PORTFOLIO_CACHE_TTL,value});
   return value;
