@@ -5,6 +5,7 @@ import { usableEvidence, evidenceTimestamp, validEvidenceConversion } from './ev
 import { OPPORTUNITY_SPEC, opportunitySpecHash, type OpportunityFactorId, type OpportunityRiskTolerance } from './opportunity-spec';
 import { financialIntegrityFindings, operatingIssuerMetricsApplicable, commonPerShareMetricsApplicable } from './financial-integrity';
 import {buildOpportunityThesis,type OpportunityThesis} from './opportunity-thesis';
+import type {RatingStatus} from './rating-status';
 
 export type OpportunityEvidence = {
   score: number | null;
@@ -37,7 +38,11 @@ export type OpportunityEvaluation = {
   riskTolerance: OpportunityRiskTolerance;
   state: OpportunityState;
   status: Status;
+  /** Finite for storage; show `displayScore()` from rating-status, never this. */
   score: number;
+  ratingStatus?: RatingStatus;
+  /** Share of obtainable, applicable model inputs observed for this listing. */
+  dataCoveragePct?: number;
   evidencedWeight: number;
   coveragePct: number;
   algorithmicCoveragePct: number;
