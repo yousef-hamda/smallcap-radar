@@ -7,10 +7,14 @@ import { companySnapshot, consumeProviderIssues, enrichSnapshotsWithSecOpportuni
 import { fetchBulkFundamentals, fetchCompanyFactsFallback, needsCompanyFacts, preliminarySnapshot, type BulkFundamentals } from './bulk';
 import { opportunityHistoryMetrics, completedSessionQuote, reviewShareSplits, shareReviewHistoryDays } from './research';
 import { applyFinancingRisk } from './financing-risk';
-import {decodeHistoryCache,encodeHistoryCache} from './history-cache';
+import {decodeHistoryCache,encodeHistoryCache,incrementalHistoryDays,mergeRecentHistory} from './history-cache';
 
 const BATCH_SIZE = 1;
-const HISTORY_BATCH_SIZE = 18;
+// The two-second scheduler pause between ticks is paid per batch, so a wider
+// batch halves the idle time. Provider concurrency is unchanged, and no new
+// wave starts after the budget, which keeps slow providers inside the lease.
+const HISTORY_BATCH_SIZE = 36;
+const HISTORY_WAVE_BUDGET_MS = 25_000;
 const PROVIDER_CONCURRENCY = 6;
 const SCORE_BATCH_SIZE = 200;
 // This stage was paying a full scheduler round trip for every 12 issuers.
@@ -93,6 +97,23 @@ export function historyCandidate(snapshot: any) {
   // security class is unresolved. Data acquisition must not silently narrow
   // the universe; the evaluator controls eligibility after identity review.
   return typeof snapshot?.symbol === 'string' && !!snapshot.symbol.trim();
+}
+
+const NOT_RATED_TYPES:Record<string,string>={warrant:'ورقة شراء (warrant)',right:'حق اكتتاب',unit:'وحدة مركبة',preferred:'سهم ممتاز'};
+const HISTORY_SKIPPED='لم يُطلب تاريخ الأسعار: ';
+/** Listed issues that are never rated need no price history. They stay in the
+ * list with this reason; an unresolved type is still fetched. */
+export const historySkipReason=(snapshot:any):string|null=>{const type=NOT_RATED_TYPES[String(snapshot?.securityType)];return type?`${HISTORY_SKIPPED}${type} لا يدخل في التقييم.`:null;};
+
+/** Request only the missing recent bars when the cached ones still agree. */
+async function scanHistory(ticker:string,now:string,lookbackDays:number):Promise<Awaited<ReturnType<typeof historicalMarketData>>>{
+  const row=await latestScanHistory(ticker),cached=row?await cachedMarketHistory(row.payload):null;
+  const days=cached?incrementalHistoryDays(cached,now,lookbackDays):null;
+  if(days!=null&&days<lookbackDays){
+    const merged=mergeRecentHistory(cached!,await historicalMarketData(ticker,now,days),now);
+    if(merged)return merged;
+  }
+  return historicalMarketData(ticker,now,lookbackDays);
 }
 
 export const publicRun = (run: any) => ({
@@ -386,7 +407,8 @@ export async function processScanBatch(runId: string) {
     const queue=JSON.parse(run.retry_queue||'[]');
     const jobs=retrying?queue.slice(0,HISTORY_BATCH_SIZE):companies.slice(run.offset,run.offset+HISTORY_BATCH_SIZE).map((company:any)=>({company,attempt:0}));
     const remaining=retrying?queue.slice(HISTORY_BATCH_SIZE):queue;
-    const entries=jobs.map((job:any)=>job.company);
+    let entries=jobs.map((job:any)=>job.company);
+    const started=Date.now();
     const now = new Date().toISOString();
     const benchmarkKey=`scan-history:v3:SPY:${now.slice(0,10)}`;
     let benchmark:Awaited<ReturnType<typeof historicalMarketData>>|null=null;
@@ -402,12 +424,14 @@ export async function processScanBatch(runId: string) {
     const rows=entries.length?(await database.prepare(`SELECT symbol,payload FROM fundamental_snapshots WHERE run_id=? AND symbol IN (${entries.map(()=>'?').join(',')})`).bind(run.id,...entries.map((c:any)=>c.ticker)).all()).results:[];
     const bySymbol=new Map<string,any>(rows.map((row:any)=>[row.symbol,row]));
     const outcomes:any[]=[];
-    for(let start=0;start<entries.length;start+=PROVIDER_CONCURRENCY)outcomes.push(...await Promise.all(entries.slice(start,start+PROVIDER_CONCURRENCY).map(async (company: any) => {
+    for(let start=0;start<entries.length&&(start===0||Date.now()-started<HISTORY_WAVE_BUDGET_MS);start+=PROVIDER_CONCURRENCY)outcomes.push(...await Promise.all(entries.slice(start,start+PROVIDER_CONCURRENCY).map(async (company: any) => {
       const row = bySymbol.get(company.ticker);
       if (!row) {await log(run.id,'history',`${company.ticker}: snapshot missing`);return {company,failed:true,retryable:false};}
       let snapshot = JSON.parse(row.payload);
       if (!historyCandidate(snapshot)) return { snapshot, company, skipped: true };
       snapshot.dataIssues=(snapshot.dataIssues??[]).filter((issue:string)=>!issue.startsWith('تعذّر تحميل تاريخ'));
+      const skipReason=historySkipReason(snapshot);
+      if(skipReason){snapshot.dataIssues=[...snapshot.dataIssues.filter((issue:string)=>!issue.startsWith(HISTORY_SKIPPED)),skipReason];return {snapshot,company};}
       const cacheKey=`scan-history:v3:${company.ticker}:${now.slice(0,10)}`;
       let retryable=true;
       try {
@@ -415,13 +439,13 @@ export async function processScanBatch(runId: string) {
         const lookbackDays=shareReviewHistoryDays(snapshot,now);
         const cachedHistory=cached&&Date.parse(now)-Date.parse(cached.retrieved_at)<24*60*60_000?await cachedMarketHistory(cached.payload):null;
         const reusable=cachedHistory&&(lookbackDays===550||(cachedHistory.requestedLookbackDays??550)>=lookbackDays);
-        const historical:Awaited<ReturnType<typeof historicalMarketData>>=reusable?cachedHistory:await historicalMarketData(company.ticker,now,lookbackDays);
+        const historical:Awaited<ReturnType<typeof historicalMarketData>>=reusable?cachedHistory:await scanHistory(company.ticker,now,lookbackDays);
         if(!reusable){
           // Stage 11 needs only recent bars. Keep the full split-event response
           // and its original coverage date, but avoid storing years of extra
           // daily rows on the constrained SQLite volume.
           const compactHistory=lookbackDays>550?historical.history.filter(bar=>Date.parse(bar.date)>=Date.parse(now)-550*86_400_000):historical.history;
-          const compact={...historical,history:compactHistory,splitReviewCoverageStart:historical.history[0]?.date,requestedLookbackDays:lookbackDays};
+          const compact={...historical,history:compactHistory,splitReviewCoverageStart:historical.splitReviewCoverageStart??historical.history[0]?.date,requestedLookbackDays:Math.max(lookbackDays,historical.requestedLookbackDays??0)};
           await database.prepare('INSERT OR REPLACE INTO raw_cache(key,source,retrieved_at,payload) VALUES(?,?,?,?)').bind(cacheKey,historical.source,historical.retrievedAt,await encodeHistoryCache(compact)).run();
         }
         const history = historical.history.filter((bar): bar is typeof bar & { close: number } => Number.isFinite(bar.close));
@@ -488,6 +512,9 @@ export async function processScanBatch(runId: string) {
       const failed=snapshot.dataIssues?.some((issue: string) => issue.startsWith('تعذّر تحميل تاريخ')) === true;
       return { snapshot, company, failed, retryable, cacheKey: failed ? undefined : cacheKey };
     })));
+    // Listings whose wave did not start stay queued for the next tick.
+    if(retrying)remaining.unshift(...jobs.slice(outcomes.length));
+    entries=entries.slice(0,outcomes.length);
     const historyFailed = outcomes.filter(outcome => outcome?.failed).length;
     for (const [index,outcome] of outcomes.entries()) {
       if(outcome.snapshot&&!outcome.skipped)writes.push(insertSnapshot(run.id,outcome.snapshot));

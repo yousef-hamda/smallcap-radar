@@ -38,7 +38,7 @@ export function sanitizeHistoricalBar(bar: MarketBar): MarketBar {
   if (!consistent) return { ...bar, open: undefined, high: undefined, low: undefined, volume: volumeValid ? bar.volume : undefined };
   return { ...bar, volume: volumeValid ? bar.volume : undefined };
 }
-export type HistoricalResult = { url:string; history:MarketBar[]; splits:{date:string;factor:number}[]|null; source:string; retrievedAt:string; availableAt:string; meta?:any; splitReviewCoverageStart?:string; requestedLookbackDays?:number };
+export type HistoricalResult = { url:string; history:MarketBar[]; splits:{date:string;factor:number}[]|null; source:string; retrievedAt:string; availableAt:string; meta?:any; splitReviewCoverageStart?:string; requestedLookbackDays?:number; fullFetchedAt?:string };
 export class HistoricalSessionsUnavailableError extends Error {
   readonly retryable=false;
   constructor(symbol:string){super(`${symbol}: no historical sessions returned by Yahoo, Cboe or Nasdaq`);this.name='HistoricalSessionsUnavailableError';}
@@ -712,6 +712,9 @@ export async function historicalMarketData(symbol: string, asOf = new Date().toI
     const fallback=cached.history.filter(row=>row.date>=from&&row.date<=to&&Number.isFinite(Date.parse(`${row.date}T00:00:00Z`))&&new Date(`${row.date}T00:00:00Z`).toISOString().slice(0,10)===row.date&&Number.isFinite(row.close)&&row.close>0);
     if(fallback.length){recordProviderIssue(`${symbol}: Nasdaq returned no usable sessions; using dated bundled history fallback`);return {url,history:fallback,splits:null,source:'Nasdaq historical · bundled dated fallback after empty response',retrievedAt:quickCache.generatedAt,availableAt:quickCache.generatedAt};}
    }
+   // Yahoo reports an unknown symbol and Nasdaq answered with no sessions: asking
+   // again within this scan cannot help.
+   if(yahooNotFound)throw new HistoricalSessionsUnavailableError(symbol);
    throw Error(`${symbol}: no historical sessions returned; successful empty responses may reflect temporary upstream or schema failures`);
   }
   return { url, history:history as MarketBar[], splits:null,source:'Nasdaq historical API · corporate actions unavailable',retrievedAt:new Date().toISOString(),availableAt:`${history.at(-1)!.date}T21:00:00.000Z` };

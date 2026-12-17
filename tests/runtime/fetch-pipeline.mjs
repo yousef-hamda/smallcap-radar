@@ -4,7 +4,8 @@ import {sqlite} from './env.mjs';
 import {setHistoryResult,setBulkQuoteTransform,historyRequests,resetOpportunityCalls,setOpportunityResearchResult} from './providers.mjs';
 import {fixtures} from '../../.test-build/fixtures.mjs';
 import {ensureSchema,db,currentHash,insertSnapshot,readState,invalidateStateCache,advanceRunEvaluationsBatch} from '../../.test-build/storage.mjs';
-import {processScanBatch} from '../../.test-build/scanner.mjs';
+import {processScanBatch,historySkipReason} from '../../.test-build/scanner.mjs';
+import {encodeHistoryCache,decodeHistoryCache} from '../../.test-build/history-cache.mjs';
 import {marketWeekdaysBetween,applyNewerQuotes,freshQuoteShare,refreshStaleQuotes,readQuoteRefresh} from '../../.test-build/quote-refresh.mjs';
 globalThis.fetch=async input=>{throw Error(`unexpected network request: ${input}`);};
 await ensureSchema();
@@ -122,4 +123,46 @@ test('a dead quote provider is tried once per episode and cannot replace a fresh
  await db().prepare("UPDATE strategy_runs SET status='running',stage=11,offset=0,error=NULL WHERE id='dead'").run();
  for(const company of companies.slice(0,3)){const row=snapshotOf(company);row.provenance.price.periodEnd=iso(0).slice(0,10);await insertSnapshot('dead',row).run();}
  const renewed=await processScanBatch('dead');assert.equal(renewed.run.status,'complete');assert.equal(calls,3);
+});
+
+const YAHOO='Yahoo Finance chart API · split-adjusted daily history and split events';
+const tradingBars=(from,to,close=10)=>{const out=[];for(let days=from;days>=to;days--)if(new Date(iso(days)).getUTCDay()%6)out.push({date:iso(days).slice(0,10),close,open:close,high:close,low:close,volume:1000});return out;};
+const yahoo=history=>({history,splits:[],source:YAHOO,url:'https://query1.finance.yahoo.com/v8/finance/chart/X?period1=5&period2=9&events=div%2Csplits',retrievedAt:iso(0),availableAt:iso(0)});
+const historyRun=async(id,companies,queue='[]',offset=0)=>{await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,stage,offset,universe,strategy_hash,retry_queue) VALUES(?,?,?,'running',?,?,10,?,?,?,?)").bind(id,iso(0),iso(0),SOURCE,companies.length,offset,JSON.stringify(companies),currentHash(),queue).run();for(const company of companies)await insertSnapshot(id,snapshotOf(company,{securityType:company.securityType})).run();};
+
+test('unrated issue types keep their listing with a reason, without requests, failures or retries',async()=>{
+ await reset();const companies=['warrant','right','unit','preferred','unknown','common'].map((securityType,index)=>listing(`T-${securityType}`,index+1,{securityType}));
+ await historyRun('types',companies);const before=historyRequests.length;
+ const tick=await processScanBatch('types'); // The mock provider fails every request.
+ const requested=new Set(historyRequests.slice(before).map(([symbol])=>symbol));assert.deepEqual(requested,new Set(['SPY','T-unknown','T-common']));
+ assert.equal(tick.run.failed,2);assert.equal(tick.run.retryPending,2);
+ const skipped=payload('types','T-warrant');assert(skipped.dataIssues.includes(historySkipReason({securityType:'warrant'})));assert(!skipped.dataIssues.some(issue=>issue.startsWith('تعذّر تحميل تاريخ')));assert.equal(historySkipReason({securityType:'unknown'}),null);
+ // A retry queue saved by the previous version drops its warrant without a request.
+ await reset();await historyRun('old-queue',[companies[0]],JSON.stringify([{company:companies[0],attempt:1}]),1);await db().prepare("UPDATE strategy_runs SET failed=1 WHERE id='old-queue'").run();
+ const calls=historyRequests.length,upgraded=await processScanBatch('old-queue');assert.equal(upgraded.run.stage,11);assert.equal(upgraded.run.failed,0);assert(!historyRequests.slice(calls).some(([symbol])=>symbol==='T-warrant'));
+});
+
+test('history requests only recent days when cached bars agree and everything after a split',async()=>{
+ for(const split of [false,true]){
+  await reset();const company=listing('INC',1),key=`scan-history:v3:INC:${iso(6).slice(0,10)}`;await historyRun('inc',[company]);
+  const cached={...yahoo(tradingBars(550,7)),retrievedAt:iso(6),splitReviewCoverageStart:iso(550).slice(0,10),requestedLookbackDays:550};
+  await db().prepare('INSERT INTO raw_cache(key,source,retrieved_at,payload) VALUES(?,?,?,?)').bind(key,YAHOO,iso(6),await encodeHistoryCache(cached)).run();
+  const before=historyRequests.length;setHistoryResult(yahoo(tradingBars(20,1,split?5:10)));
+  await processScanBatch('inc');const calls=historyRequests.slice(before).filter(([symbol])=>symbol==='INC').map(call=>call[2]);
+  assert(calls[0]<30);assert.deepEqual(calls.slice(1),split?[550]:[]);
+  const rows=sqlite.prepare("SELECT key,payload FROM raw_cache WHERE key LIKE 'scan-history:v3:INC:%'").all();assert.equal(rows.length,1,'one cached copy per ticker');assert.notEqual(rows[0].key,key);
+  const saved=await decodeHistoryCache(rows[0].payload);assert.equal(saved.history.at(-1).date,tradingBars(20,1).at(-1).date);
+  if(!split){assert.equal(saved.history.length,tradingBars(550,1).length);assert.equal(payload('inc','INC').low52w,10);assert(payload('inc','INC').ma30w!=null);}
+ }
+});
+
+test('listings not started within the history budget wait for the next tick',async()=>{
+ await reset();const companies=Array.from({length:20},(_,index)=>listing(`SLOW${index}`,index+1));await historyRun('slow',companies);
+ const realNow=Date.now;let offset=0;Date.now=()=>realNow()+offset;
+ setHistoryResult(yahoo(tradingBars(550,1)));const provider=await import('./providers.mjs');assert(provider.historyCalls>=0);
+ // Every snapshot read by the first wave moves the clock past the budget.
+ const original=sqlite.prepare.bind(sqlite);sqlite.prepare=sql=>{if(sql.startsWith('SELECT retrieved_at,payload FROM raw_cache'))offset+=5_000;return original(sql);};
+ try{const tick=await processScanBatch('slow');assert(tick.run.offset>=6&&tick.run.offset<20,`offset ${tick.run.offset}`);assert.equal(tick.run.stage,10);}finally{sqlite.prepare=original;Date.now=realNow;}
+ await db().prepare("UPDATE strategy_runs SET lease_until=0 WHERE id='slow'").run();
+ assert.equal((await processScanBatch('slow')).run.stage,11);
 });
