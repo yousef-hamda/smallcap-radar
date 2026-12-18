@@ -18,7 +18,7 @@ export const coverageText=(evaluation:Rated)=>evaluation.dataCoveragePct!==undef
 export function RatingScore({evaluation,securityType}:{evaluation:Rated;securityType?:string}){
  const score=displayScore(evaluation),status=ratingStatusOf(evaluation),outside=evaluation.factors?.filter(factor=>isExcludedFactor(factor as Factor)).length??0;
  if(score==null)return <div className="opportunity-score no-score"><b>{ratingStatusText[status]}</b><em>{status==='not-rated'?evaluation.ratingNote||notRatedReason(securityType):coverageText(evaluation)}</em></div>;
- return <div className="opportunity-score"><strong>{score.toFixed(2)}</strong><span>/ 100</span><em>{evaluation.dataCoveragePct!==undefined?coverageText(evaluation):'درجة التقييم الموزونة'}{outside>0&&` · ${outside} من ${evaluation.factors!.length} عوامل خارج الدرجة`}</em>{status==='partial'&&<b className="partial-mark">{ratingStatusText.partial}</b>}</div>;
+ return <div className="opportunity-score"><div className="score-line"><strong>{score.toFixed(2)}</strong><span>/ 100</span></div><em>{evaluation.dataCoveragePct!==undefined?coverageText(evaluation):'درجة التقييم الموزونة'}{outside>0&&` · ${outside} من ${evaluation.factors!.length} عوامل خارج الدرجة`}</em>{status==='partial'&&<b className="partial-mark">{ratingStatusText.partial}</b>}</div>;
 }
 
 type Factor=OpportunityEvaluation['factors'][number];
@@ -26,7 +26,7 @@ type Factor=OpportunityEvaluation['factors'][number];
  * saved ratings have neither field and count every factor at its weight. */
 export const isExcludedFactor=(factor:Factor)=>factor.excluded===true||factor.effectiveWeight===0||factor.weight===0;
 /** The share of this listing's score, when the engine reports it. */
-export const weightText=(factor:Factor)=>isExcludedFactor(factor)?`الوزن المعلن ${factor.weight}% · خارج الدرجة`:factor.effectiveWeight!=null&&factor.effectiveWeight!==factor.weight?`الوزن الفعلي ${factor.effectiveWeight}% (المعلن ${factor.weight}%)`:`الوزن ${factor.weight}%`;
+export const weightText=(factor:Factor)=>isExcludedFactor(factor)?`الوزن المعلن ${factor.weight}%`:factor.effectiveWeight!=null&&factor.effectiveWeight!==factor.weight?`الوزن الفعلي ${factor.effectiveWeight}% (المعلن ${factor.weight}%)`:`الوزن ${factor.weight}%`;
 export const componentLabel=(id:string,fallback:Record<string,string>={})=>RATING_COMPONENT_LABELS[id]??fallback[id]??id;
 type Missing={name:string;reason:string|null};
 /** What a grade used and what it lacked, with the reason when one is known.

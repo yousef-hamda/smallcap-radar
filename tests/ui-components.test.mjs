@@ -122,6 +122,9 @@ test('a dated saved profile cannot replace a newer completed-session quote',asyn
  assert.equal(mergeRecentQuote(older,current).price,18);
  assert.equal(mergeRecentQuote(current,older).price,18);
  assert.equal(mergeRecentQuote(current,older).dailyChange,.03);
+ // A list card's equal quote has trimmed provenance; the profile keeps its own.
+ const card={...current,provenance:{price:{periodEnd:'2026-10-14',availableAt:'2026-10-14T21:00:00Z'},dailyChange:{periodEnd:'2026-10-14',availableAt:'2026-10-14T21:00:00Z'}}};
+ assert.equal(mergeRecentQuote(current,card).provenance.price,current.provenance.price);
 });
 
 test('company profile consumes only the canonical Opportunity evaluation',async()=>{
@@ -705,15 +708,16 @@ test('factors outside the score are listed as such, with their missing inputs an
  assert.deepEqual(basis.missing,[{name:RATING_COMPONENT_LABELS['fcf-yield'],reason:'التدفق النقدي الحر سالب'}]);
  assert.deepEqual(factorEvidence({...factor,missingInputs:['runway'],calculation:{inputs:[]}},{},{factors:[]},()=>'').missing,[{name:RATING_COMPONENT_LABELS.runway,reason:null}]);
  assert.equal(weightText(factor),'الوزن الفعلي 31.25% (المعلن 25%)');assert.equal(weightText({...factor,effectiveWeight:25}),'الوزن 25%');assert.equal(weightText({weight:12}),'الوزن 12%','older ratings keep their weight');
- const outside={...factor,effectiveWeight:0,excluded:true};assert.equal(isExcludedFactor(outside),true);assert.equal(weightText(outside),'الوزن المعلن 25% · خارج الدرجة');assert.doesNotMatch(weightText(outside),/ 0%/);
+ const outside={...factor,effectiveWeight:0,excluded:true};assert.equal(isExcludedFactor(outside),true);assert.equal(weightText(outside),'الوزن المعلن 25%','an excluded factor shows its published weight, never 0%');
  const card=renderToStaticMarkup(React.createElement(RatingScore,{evaluation:{score:72.5,ratingStatus:'partial',dataCoveragePct:70,factors:[outside,{...factor},{weight:10}]}}));
  assert.match(card,/72\.50/);assert.match(card,/1 من 3 عوامل خارج الدرجة/);
  const note='شركة استحواذ بلا نشاط تشغيلي، لذلك لا تُقيَّم.';
  const unrated=renderToStaticMarkup(React.createElement(RatingScore,{evaluation:{score:0,ratingStatus:'not-rated',ratingNote:note},securityType:'common'}));
  assert.match(unrated,new RegExp(note));assert.doesNotMatch(unrated,/0\.00/);
  // The engine's own output: no factor of an unrated listing reads as a zero weight.
- const evaluation=engine.evaluateOpportunity({symbol:'NOTE',name:'Fixture',asOf:'2026-10-03T12:00:00Z',provenance:{}},{}, {horizonMonths:9});
- assert.equal(typeof evaluation.ratingNote,'string');assert(evaluation.factors.every(item=>isExcludedFactor(item)&&/خارج الدرجة/.test(weightText(item))));
  const source=await readFile(path.join(root,'app/company-sheet.tsx'),'utf8');
+ const evaluation=engine.evaluateOpportunity({symbol:'NOTE',name:'Fixture',asOf:'2026-10-03T12:00:00Z',provenance:{}},{}, {horizonMonths:9});
+ assert.equal(typeof evaluation.ratingNote,'string');assert(evaluation.factors.every(item=>isExcludedFactor(item)&&!/ 0%/.test(weightText(item))));
+ assert.match(source,/score==null\?'لا توجد درجة لهذا السهم، فهذا العامل للاطلاع فقط'/);
  assert.match(source,/opportunityEvaluation\.ratingNote&&<p className="rating-note">/);assert.match(source,/item\.reason&&<span> · \{item\.reason\}/);
 });

@@ -228,3 +228,6 @@ button,input{font:inherit}button,a{-webkit-tap-highlight-color:transparent}butto
 .opportunity-detail-factors article.excluded{border-style:dashed}.opportunity-detail-factors article.excluded>strong{color:var(--muted);font-weight:500}
 .opportunity-detail-factors .factor-missing{display:grid;gap:--spacing(1);color:var(--yellow);font-size:12px}.opportunity-detail-factors .factor-missing ul{margin:0;padding-inline-start:--spacing(4);display:grid;gap:2px;line-height:1.6}.opportunity-detail-factors .factor-missing li span{color:var(--muted)}
 .detail-strategy .rating-note{color:var(--foreground);margin-bottom:--spacing(2)}
+/* The number and its scale stay together however long the line beneath is. */
+.opportunity-score .score-line{grid-column:1/-1;display:flex;align-items:baseline;gap:5px;justify-content:flex-end}.opportunity-score .score-line>span{color:var(--muted);font-size:13px}
+@media(max-width:420px){.opportunity-score .score-line{justify-content:flex-start}}
