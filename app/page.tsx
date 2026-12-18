@@ -39,7 +39,9 @@ export function mergeRecentQuote(base:Snapshot,alternative:Snapshot):Snapshot {
   const incoming=alternative.provenance[field],current=base.provenance[field];
   if(!Number.isFinite(alternative[field])||!incoming?.periodEnd)continue;
   if(current?.periodEnd&&incoming.periodEnd<current.periodEnd)continue;
-  if(current?.periodEnd===incoming.periodEnd&&current.availableAt&&incoming.availableAt<current.availableAt)continue;
+  // Only a strictly newer quote replaces the profile's: an equal one from a list
+  // card carries trimmed provenance and would break the match with the rating.
+  if(current?.periodEnd===incoming.periodEnd&&current.availableAt&&incoming.availableAt<=current.availableAt)continue;
   result[field]=alternative[field];
   result.provenance[field]=incoming;
  }

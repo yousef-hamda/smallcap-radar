@@ -122,12 +122,15 @@ test('a dated saved profile cannot replace a newer completed-session quote',asyn
  assert.equal(mergeRecentQuote(older,current).price,18);
  assert.equal(mergeRecentQuote(current,older).price,18);
  assert.equal(mergeRecentQuote(current,older).dailyChange,.03);
+ // A list card's equal quote has trimmed provenance; the profile keeps its own.
+ const card={...current,provenance:{price:{periodEnd:'2026-10-14',availableAt:'2026-10-14T21:00:00Z'},dailyChange:{periodEnd:'2026-10-14',availableAt:'2026-10-14T21:00:00Z'}}};
+ assert.equal(mergeRecentQuote(current,card).provenance.price,current.provenance.price);
 });
 
 test('company profile consumes only the canonical Opportunity evaluation',async()=>{
  const source=await readFile(path.join(root,'app/company-sheet.tsx'),'utf8');
  const route=await readFile(path.join(root,'app/api/company/route.ts'),'utf8');
- assert.match(source,/opportunityEvaluation\.factors\.filter\(f=>!isExcludedFactor\(f\)\)\.map/);
+ assert.match(source,/opportunityEvaluation\.factors\.map\(f=>/);assert.match(source,/outside\?'خارج الدرجة'/);
  assert.match(source,/displayScore\(opportunityEvaluation\)/);assert.doesNotMatch(source,/opportunityEvaluation\.score\b/,'a raw score is never shown directly');
  assert.match(source,/أدلة القوة المالية والسيولة/);assert.match(source,/unrestrictedCash/);assert.match(source,/النقص يقلل تغطية الأدلة المصدرية للعامل/);
  assert.doesNotMatch(source,/evaluateStrategy|SPECS\.(core|bounce)|فرص الارتداد|القيمة الأساسية/);
@@ -150,7 +153,13 @@ test('company profile exposes collapsed Arabic availability diagnostics only for
  assert.equal(module.matchingAvailabilityReport(snapshot,{...evaluation,snapshotHash:'mismatch'}),null);
  assert.equal(module.matchingAvailabilityReport(snapshot,{...evaluation,horizonMonths:121}),null);
  const html=renderToStaticMarkup(React.createElement(module.OpportunityAvailabilityBreakdown,{report,horizonMonths:evaluation.horizonMonths,asOf:evaluation.asOf}));
- assert.match(html,/فجوات مدخلات العوامل/);assert.match(html,/حالة الحقوق/);assert.match(html,/لا يغيّر الدرجة أو النقاط أو التغطية/);assert.match(html,/لا يثبت صلاحية البيانات أو حقوق استخدامها أو إعادة توزيعها/);
+ assert.match(html,/فجوات مدخلات العوامل/);
+ // New shape: engine component labels, and a reason's own text before its code label.
+ assert.match(html,/القيمة الجوهرية المقدرة/);
+ const component=report.factors[0].components[0];
+ const detailed={...report,factors:[{...report.factors[0],components:[{...component,state:'missing',reasons:[{code:'source-conflict',text:'القيمة السوقية لا تتفق مع عدد الأسهم في تقرير SEC',input:'marketCap'}],inputs:[{key:'marketCap',available:false,rightsStatus:'unknown',reason:'source-conflict'}]}]}]};
+ const detailedHtml=renderToStaticMarkup(React.createElement(module.OpportunityAvailabilityBreakdown,{report:detailed,horizonMonths:9,asOf:evaluation.asOf}));
+ assert.match(detailedHtml,/القيمة السوقية لا تتفق مع عدد الأسهم في تقرير SEC · القيمة السوقية/);assert.match(detailedHtml,/حالة الحقوق: غير معروف/);assert.match(html,/لا يغيّر الدرجة أو النقاط أو التغطية/);assert.match(html,/لا يثبت صلاحية البيانات أو حقوق استخدامها أو إعادة توزيعها/);
  assert.doesNotMatch(html,/987654321/);
 });
 
@@ -660,7 +669,7 @@ test('a listing without a score shows words, never zero, and no text suggests a 
  const legacy=render({score:44.5,modelInputCoveragePct:61});assert.match(legacy,/44\.50/);assert.match(legacy,/درجة التقييم الموزونة/);
  assert.equal(scoreText({score:0,ratingStatus:'not-rated'}),'غير مقيَّم');assert.equal(scoreText({score:7,ratingStatus:'rated'}),'7.00 / 100');
  const factor={id:'valuation',weight:25,calculation:{inputs:[{name:'p-fcf:grade',value:7},{name:'ev-sales:grade',value:'missing-zero'},{name:'p-fcf:weight',value:3}]}};
- assert.deepEqual(factorEvidence(factor,{'p-fcf':'السعر إلى التدفق'},{}),{used:['السعر إلى التدفق'],missing:['ev-sales']});
+ assert.deepEqual(factorEvidence(factor,{'p-fcf':'السعر إلى التدفق'},{}),{used:['السعر إلى التدفق'],missing:[{name:'ev-sales',reason:null}]});
  assert.equal(isExcludedFactor({...factor,excluded:true}),true);assert.equal(isExcludedFactor({...factor,weight:0}),true);assert.equal(isExcludedFactor(factor),false);
 });
 
@@ -688,4 +697,27 @@ test('the preview server compresses large text only when asked and leaves downlo
   const gzip=await get('/',{'accept-encoding':'gzip, br'});assert.equal(gzip.headers['content-encoding'],'gzip');assert.equal(gzip.headers.vary,'Cookie, Accept-Encoding');assert.equal(zlib.gunzipSync(gzip.body).toString(),text);assert(gzip.body.length<text.length/10);
   for(const [url,headers]of [['/',{}],['/small',{'accept-encoding':'gzip'}],['/image',{'accept-encoding':'gzip'}],['/download',{'accept-encoding':'gzip'}]])assert.equal((await get(url,headers)).headers['content-encoding'],undefined,url);
  }finally{server.close();}
+});
+
+test('factors outside the score are listed as such, with their missing inputs and reasons',async()=>{
+ const [{factorEvidence,weightText,isExcludedFactor,RatingScore},{RATING_COMPONENT_LABELS},engine]=await Promise.all([vite.ssrLoadModule('/app/rating-display.tsx'),vite.ssrLoadModule('/lib/opportunity-proxies.ts'),vite.ssrLoadModule('/lib/opportunity-engine.ts')]);
+ const factor={id:'valuation',label:'التقييم',weight:25,effectiveWeight:31.25,excluded:false,missingInputs:['fcf-yield'],calculation:{inputs:[{name:'sales-multiple:grade',value:6},{name:'fcf-yield:grade',value:'missing:issuer-negative-fcf'}]}};
+ const report={factors:[{factorId:'valuation',components:[{componentId:'fcf-yield',label:'عائد التدفق النقدي الحر',state:'missing',reasons:[{code:'component-requirement-unmet',text:'التدفق النقدي الحر سالب'}],inputs:[]}]}]};
+ const basis=factorEvidence(factor,{},report,()=>'سبب عام');
+ assert.deepEqual(basis.used,[RATING_COMPONENT_LABELS['sales-multiple']]);
+ assert.deepEqual(basis.missing,[{name:RATING_COMPONENT_LABELS['fcf-yield'],reason:'التدفق النقدي الحر سالب'}]);
+ assert.deepEqual(factorEvidence({...factor,missingInputs:['runway'],calculation:{inputs:[]}},{},{factors:[]},()=>'').missing,[{name:RATING_COMPONENT_LABELS.runway,reason:null}]);
+ assert.equal(weightText(factor),'الوزن الفعلي 31.25% (المعلن 25%)');assert.equal(weightText({...factor,effectiveWeight:25}),'الوزن 25%');assert.equal(weightText({weight:12}),'الوزن 12%','older ratings keep their weight');
+ const outside={...factor,effectiveWeight:0,excluded:true};assert.equal(isExcludedFactor(outside),true);assert.equal(weightText(outside),'الوزن المعلن 25%','an excluded factor shows its published weight, never 0%');
+ const card=renderToStaticMarkup(React.createElement(RatingScore,{evaluation:{score:72.5,ratingStatus:'partial',dataCoveragePct:70,factors:[outside,{...factor},{weight:10}]}}));
+ assert.match(card,/72\.50/);assert.match(card,/1 من 3 عوامل خارج الدرجة/);
+ const note='شركة استحواذ بلا نشاط تشغيلي، لذلك لا تُقيَّم.';
+ const unrated=renderToStaticMarkup(React.createElement(RatingScore,{evaluation:{score:0,ratingStatus:'not-rated',ratingNote:note},securityType:'common'}));
+ assert.match(unrated,new RegExp(note));assert.doesNotMatch(unrated,/0\.00/);
+ // The engine's own output: no factor of an unrated listing reads as a zero weight.
+ const source=await readFile(path.join(root,'app/company-sheet.tsx'),'utf8');
+ const evaluation=engine.evaluateOpportunity({symbol:'NOTE',name:'Fixture',asOf:'2026-10-03T12:00:00Z',provenance:{}},{}, {horizonMonths:9});
+ assert.equal(typeof evaluation.ratingNote,'string');assert(evaluation.factors.every(item=>isExcludedFactor(item)&&!/ 0%/.test(weightText(item))));
+ assert.match(source,/score==null\?'لا توجد درجة لهذا السهم، فهذا العامل للاطلاع فقط'/);
+ assert.match(source,/opportunityEvaluation\.ratingNote&&<p className="rating-note">/);assert.match(source,/item\.reason&&<span> · \{item\.reason\}/);
 });

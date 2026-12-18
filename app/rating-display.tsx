@@ -1,5 +1,5 @@
 import type {OpportunityEvaluation} from '@/lib/opportunity-engine';
-import type {OpportunityAvailabilityReport} from '@/lib/opportunity-proxies';
+import {RATING_COMPONENT_LABELS,type OpportunityAvailabilityReport} from '@/lib/opportunity-proxies';
 import {displayScore,ratingStatusOf,type RatingStatus} from '@/lib/rating-status';
 
 export const ratingStatusText:Record<RatingStatus,string>={rated:'بيانات كافية',partial:'بيانات جزئية',insufficient:'لا تتوفر بيانات كافية','not-rated':'غير مقيَّم'};
@@ -9,28 +9,36 @@ const securityReason:Record<string,string>={
 };
 /** Why a listing has no rating, in plain words. */
 export const notRatedReason=(securityType?:string)=>securityReason[securityType??'']??'هذه الورقة ليست سهم شركة يمكن تقييمه بهذا النموذج.';
-type Rated=Pick<OpportunityEvaluation,'score'|'ratingStatus'|'dataCoveragePct'|'modelInputCoveragePct'>;
+type Rated=Pick<OpportunityEvaluation,'score'|'ratingStatus'|'dataCoveragePct'|'modelInputCoveragePct'>&{ratingNote?:string;factors?:ReadonlyArray<Pick<OpportunityEvaluation['factors'][number],'weight'|'excluded'|'effectiveWeight'>>};
 export const scoreText=(evaluation:Rated)=>{const score=displayScore(evaluation);return score==null?ratingStatusText[ratingStatusOf(evaluation)]:`${score.toFixed(2)} / 100`;};
 /** Ratings saved before the status contract keep the figure they were shown with. */
 export const coverageText=(evaluation:Rated)=>evaluation.dataCoveragePct!==undefined?`تغطية البيانات ${evaluation.dataCoveragePct.toFixed(0)}%`:`مدخلات التقييم الآلي ${(evaluation.modelInputCoveragePct??0).toFixed(0)}%`;
 
 /** The score, or the reason there is none. A missing score never reads as 0. */
 export function RatingScore({evaluation,securityType}:{evaluation:Rated;securityType?:string}){
- const score=displayScore(evaluation),status=ratingStatusOf(evaluation);
- if(score==null)return <div className="opportunity-score no-score"><b>{ratingStatusText[status]}</b><em>{status==='not-rated'?notRatedReason(securityType):coverageText(evaluation)}</em></div>;
- return <div className="opportunity-score"><strong>{score.toFixed(2)}</strong><span>/ 100</span><em>{evaluation.dataCoveragePct!==undefined?coverageText(evaluation):'درجة التقييم الموزونة'}</em>{status==='partial'&&<b className="partial-mark">{ratingStatusText.partial}</b>}</div>;
+ const score=displayScore(evaluation),status=ratingStatusOf(evaluation),outside=evaluation.factors?.filter(factor=>isExcludedFactor(factor as Factor)).length??0;
+ if(score==null)return <div className="opportunity-score no-score"><b>{ratingStatusText[status]}</b><em>{status==='not-rated'?evaluation.ratingNote||notRatedReason(securityType):coverageText(evaluation)}</em></div>;
+ return <div className="opportunity-score"><div className="score-line"><strong>{score.toFixed(2)}</strong><span>/ 100</span></div><em>{evaluation.dataCoveragePct!==undefined?coverageText(evaluation):'درجة التقييم الموزونة'}{outside>0&&` · ${outside} من ${evaluation.factors!.length} عوامل خارج الدرجة`}</em>{status==='partial'&&<b className="partial-mark">{ratingStatusText.partial}</b>}</div>;
 }
 
-type Factor=OpportunityEvaluation['factors'][number]&{excluded?:boolean;missingInputs?:unknown};
-/** A factor published outside the score carries `excluded`, or a zero weight. */
-export const isExcludedFactor=(factor:OpportunityEvaluation['factors'][number])=>(factor as Factor).excluded===true||factor.weight===0;
-/** What a grade used and what it lacked. The saved calculation is the authority
- * (`<component>:grade` is a number when used); the availability report fills in
- * only when a calculation lists no components. */
-export function factorEvidence(factor:OpportunityEvaluation['factors'][number],componentLabels:Record<string,string>,inputLabels:Record<string,string>,report?:OpportunityAvailabilityReport|null){
- const label=(id:string)=>componentLabels[id]??inputLabels[id]??id,used=new Set<string>(),missing=new Set<string>();
- for(const input of factor.calculation?.inputs??[]){if(!input.name.endsWith(':grade'))continue;(typeof input.value==='number'?used:missing).add(label(input.name.slice(0,-':grade'.length)));}
- if(!used.size&&!missing.size)for(const component of report?.factors.find(item=>item.factorId===factor.id)?.components??[])(component.state==='usable'?used:missing).add(label(component.componentId));
- const named=(factor as Factor).missingInputs;if(Array.isArray(named))for(const item of named)if(typeof item==='string')missing.add(label(item));
- return {used:[...used],missing:[...missing].filter(item=>!used.has(item))};
+type Factor=OpportunityEvaluation['factors'][number];
+/** Outside the score: `excluded`, or no share of this listing's score. Older
+ * saved ratings have neither field and count every factor at its weight. */
+export const isExcludedFactor=(factor:Factor)=>factor.excluded===true||factor.effectiveWeight===0||factor.weight===0;
+/** The share of this listing's score, when the engine reports it. */
+export const weightText=(factor:Factor)=>isExcludedFactor(factor)?`الوزن المعلن ${factor.weight}%`:factor.effectiveWeight!=null&&factor.effectiveWeight!==factor.weight?`الوزن الفعلي ${factor.effectiveWeight}% (المعلن ${factor.weight}%)`:`الوزن ${factor.weight}%`;
+export const componentLabel=(id:string,fallback:Record<string,string>={})=>RATING_COMPONENT_LABELS[id]??fallback[id]??id;
+type Missing={name:string;reason:string|null};
+/** What a grade used and what it lacked, with the reason when one is known.
+ * The engine's `missingInputs` and the saved calculation (`<component>:grade`
+ * is a number when used) come first; the availability report supplies reasons,
+ * and the components only when a calculation lists none. */
+export function factorEvidence(factor:Factor,fallbackLabels:Record<string,string>,report?:OpportunityAvailabilityReport|null,reasonLabel:(code:string)=>string=()=>''){
+ const components=report?.factors?.find(item=>item.factorId===factor.id)?.components??[],usedIds=new Set<string>(),missingIds=new Set<string>();
+ for(const input of factor.calculation?.inputs??[]){if(!input.name.endsWith(':grade'))continue;(typeof input.value==='number'?usedIds:missingIds).add(input.name.slice(0,-':grade'.length));}
+ if(Array.isArray(factor.missingInputs))for(const id of factor.missingInputs)if(typeof id==='string')missingIds.add(id);
+ if(!usedIds.size&&!missingIds.size)for(const component of components)(component.state==='usable'?usedIds:missingIds).add(component.componentId);
+ const why=(id:string)=>{const texts=[...new Set((components.find(item=>item.componentId===id)?.reasons??[]).map(reason=>reason.text||reasonLabel(reason.code)).filter(Boolean))];return texts.length?texts.join('؛ '):null;};
+ const label=(id:string)=>RATING_COMPONENT_LABELS[id]??components.find(item=>item.componentId===id)?.label??fallbackLabels[id]??id;
+ return {used:[...usedIds].filter(id=>!missingIds.has(id)).map(label),missing:[...missingIds].map((id):Missing=>({name:label(id),reason:why(id)}))};
 }
