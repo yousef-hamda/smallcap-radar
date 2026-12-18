@@ -9,8 +9,11 @@ import {evaluateOpportunityDossier,opportunityDossierFromSnapshot} from './oppor
 
 import {OPPORTUNITY_SPEC,opportunitySpecHash} from './opportunity-spec';
 import {secUserAgentCacheVersion} from './sec-user-agent';
-import {peerObservation,peerContext,uniqueIssuerPeers,compactPeerObservation,type PeerObservation} from './opportunity-peers';
+import {industryObservation} from './opportunity-metrics';
+import {buildIndustryContext,buildIndustryDistributions,industryKeys,industryPartition,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS,type IndustryDistribution,type IndustryObservation} from './industry-grades';
 import {alignSnapshotFinancials} from './financial-integrity';
+/** Exactly what the evaluation reads, so pass 1 and grading see the same ratios. */
+const ratingInput=(snapshot:Snapshot)=>applyFinancingRisk(alignSnapshotFinancials(snapshot));
 export const db=()=>{const d=(env as any).DB;if(!d)throw Error('قاعدة البيانات غير متاحة');return d;};
 let schemaPromise:Promise<void>|null=null;
 async function ensureColumn(d:ReturnType<typeof db>,table:string,name:string,definition:string){
@@ -77,6 +80,12 @@ export async function ensureSchema(){
   d.prepare("CREATE TABLE IF NOT EXISTS opportunity_issuer_listing_counts (run_id TEXT NOT NULL,generation TEXT NOT NULL,cik INTEGER NOT NULL,listing_count INTEGER NOT NULL,PRIMARY KEY(run_id,generation,cik))"),
   d.prepare("CREATE TABLE IF NOT EXISTS opportunity_peer_observations (run_id TEXT NOT NULL,generation TEXT NOT NULL,cik INTEGER NOT NULL,symbol TEXT NOT NULL,sic INTEGER NOT NULL,end TEXT NOT NULL,revenue REAL NOT NULL,gross_margin REAL NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(run_id,generation,cik))"),
   d.prepare("CREATE INDEX IF NOT EXISTS opportunity_peer_lookup_v2_idx ON opportunity_peer_observations(run_id,generation,sic,julianday(end),revenue,cik)"),
+  // Industry grading: one canonical observation per issuer (dropped once the
+  // distributions exist) and the saved per-industry distributions the
+  // published evaluations were graded against.
+  d.prepare("CREATE TABLE IF NOT EXISTS opportunity_industry_issuers (run_id TEXT NOT NULL,generation TEXT NOT NULL,cik INTEGER NOT NULL,partition TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(run_id,generation,cik))"),
+  d.prepare("CREATE INDEX IF NOT EXISTS opportunity_industry_issuers_partition_idx ON opportunity_industry_issuers(run_id,generation,partition)"),
+  d.prepare("CREATE TABLE IF NOT EXISTS opportunity_industry_distributions (run_id TEXT NOT NULL,generation TEXT NOT NULL,key TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(run_id,generation,key))"),
   d.prepare('DROP TRIGGER IF EXISTS opportunity_rating_update'),
   d.prepare("CREATE TRIGGER IF NOT EXISTS opportunity_rating_update AFTER UPDATE ON fundamental_snapshots WHEN NOT EXISTS(SELECT 1 FROM opportunity_archive_write_guard WHERE snapshot_id=NEW.id) BEGIN INSERT INTO opportunity_rating_versions(run_id,revision) VALUES(NEW.run_id,1) ON CONFLICT(run_id) DO UPDATE SET revision=revision+1; END"),
   ...['INSERT','DELETE'].map(operation=>d.prepare(`CREATE TRIGGER IF NOT EXISTS opportunity_rating_${operation.toLowerCase()} AFTER ${operation} ON fundamental_snapshots BEGIN INSERT INTO opportunity_rating_versions(run_id,revision) VALUES(${operation==='DELETE'?'OLD':'NEW'}.run_id,1) ON CONFLICT(run_id) DO UPDATE SET revision=revision+1; END`)),
@@ -529,6 +538,9 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
   if(job.rubric_hash!==rubric||Number(job.expected_revision)!==actualRevision){
    const generation=crypto.randomUUID();
    await d.prepare("UPDATE opportunity_evaluation_jobs SET generation=?,input_revision=?,expected_revision=?,rubric_hash=?,phase='peers',cursor='',batch_token='' WHERE run_id=? AND owner=?").bind(generation,actualRevision,actualRevision,rubric,runId,owner).run();
+   // Issuer observations of an abandoned generation are never read again. The
+   // distributions stay until the next publish: the list still shown was graded on them.
+   await d.prepare('DELETE FROM opportunity_industry_issuers WHERE run_id=? AND generation<>?').bind(runId,generation).run();
    job={...job,generation,input_revision:actualRevision,expected_revision:actualRevision,rubric_hash:rubric,phase:'peers',cursor:''};
   }
   const generation=String(job.generation),phase=String(job.phase),cursor=String(job.cursor??''),expected=Number(job.expected_revision),batchToken=crypto.randomUUID();
@@ -537,27 +549,44 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
   const gated= (sql:string,bindings:any[])=>d.prepare(sql).bind(...bindings,runId,generation,owner,batchToken);
   if(phase==='peers'){
    const rows=(await d.prepare('SELECT id,symbol,payload,evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol>? ORDER BY symbol COLLATE BINARY ASC LIMIT ?').bind(runId,cursor,Math.min(size,98)).all()).results as any[];
-   const observations:PeerObservation[]=[];
-   for(const raw of rows){const restored=await restoreArchivedRow(raw);const observation=peerObservation(JSON.parse(restored.payload));if(observation)observations.push(observation);}
+   // Pass 1 of industry grading: each listing's comparable ratios, read the
+   // same way the evaluation reads them.
+   const observations:IndustryObservation[]=[];
+   for(const raw of rows){const restored=await restoreArchivedRow(raw);const observation=industryObservation(ratingInput(JSON.parse(restored.payload)));if(observation)observations.push(observation);}
    const writes:any[]=[gate];
-   for(const observation of observations)writes.push(gated('INSERT OR REPLACE INTO opportunity_peer_candidates(run_id,generation,symbol,cik,payload) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?)',[runId,generation,observation.symbol,observation.cik,JSON.stringify(compactPeerObservation(observation))]));
+   for(const observation of observations)writes.push(gated('INSERT OR REPLACE INTO opportunity_peer_candidates(run_id,generation,symbol,cik,payload) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?)',[runId,generation,observation.symbol,observation.cik,JSON.stringify(observation)]));
    const done=rows.length<Math.min(size,98),nextCursor=done?'':String(rows.at(-1)?.symbol??cursor),nextPhase=done?'canonical':'peers';
    writes.push(checkpoint(nextPhase,nextCursor));await d.batch(writes);
   }else if(phase==='canonical'){
    const ciks=(await d.prepare('SELECT cik FROM opportunity_peer_candidates WHERE run_id=? AND generation=? AND cik>CAST(? AS INTEGER) GROUP BY cik ORDER BY cik LIMIT ?').bind(runId,generation,cursor,Math.min(size,98)).all()).results as any[];
-   const candidatesByCik=new Map<number,PeerObservation[]>();
+   const candidatesByCik=new Map<number,IndustryObservation[]>();
    if(ciks.length){
     const candidateRows=(await d.prepare(`SELECT cik,payload FROM opportunity_peer_candidates WHERE run_id=? AND generation=? AND cik IN (${ciks.map(()=>'?').join(',')}) ORDER BY cik,symbol COLLATE BINARY`).bind(runId,generation,...ciks.map(row=>row.cik)).all()).results as any[];
     for(const item of candidateRows){const list=candidatesByCik.get(Number(item.cik))??[];list.push(JSON.parse(item.payload));candidatesByCik.set(Number(item.cik),list);}
    }
    const canonical=[];
-   for(const row of ciks){const unique=uniqueIssuerPeers(candidatesByCik.get(Number(row.cik))??[]);if(unique.length)canonical.push(unique[0]);}
+   // One vote per issuer, whatever its number of listings.
+   for(const row of ciks)canonical.push(...uniqueIndustryIssuers(candidatesByCik.get(Number(row.cik))??[]));
    const writes:any[]=[gate];
-   for(const peer of canonical)writes.push(gated('INSERT OR REPLACE INTO opportunity_peer_observations(run_id,generation,cik,symbol,sic,end,revenue,gross_margin,payload) SELECT ?,?,?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?)',[runId,generation,peer.cik,peer.symbol,peer.sic,peer.end,peer.revenue,peer.grossMargin,JSON.stringify(peer)]));
+   for(const issuer of canonical)writes.push(gated('INSERT OR REPLACE INTO opportunity_industry_issuers(run_id,generation,cik,partition,payload) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?)',[runId,generation,issuer.cik,industryPartition(issuer),JSON.stringify(issuer)]));
    const done=ciks.length<Math.min(size,98),nextCursor=done?'':String(ciks.at(-1)?.cik??cursor);
-   const runScope=done?await d.prepare('SELECT source FROM strategy_runs WHERE id=?').bind(runId).first() as any:null;
-   const nextPhase=done?(String(runScope?.source??'').endsWith('· full')?'issuer_counts':'evaluate'):'canonical';
-   writes.push(checkpoint(nextPhase,nextCursor));await d.batch(writes);
+   writes.push(checkpoint(done?'distributions':'canonical',nextCursor));await d.batch(writes);
+  }else if(phase==='distributions'){
+   // Pass 2: one SIC-2 industry per slice holds every narrower group inside
+   // it, so its 4-, 3- and 2-digit distributions are complete here. Groups
+   // below the minimum are never used for grading and are not saved.
+   const next=await d.prepare('SELECT partition FROM opportunity_industry_issuers WHERE run_id=? AND generation=? AND partition>? ORDER BY partition LIMIT 1').bind(runId,generation,cursor).first() as any;
+   const partition=next?String(next.partition):'';
+   const issuers=partition?((await d.prepare('SELECT payload FROM opportunity_industry_issuers WHERE run_id=? AND generation=? AND partition=? ORDER BY cik').bind(runId,generation,partition).all()).results as any[]).map(row=>JSON.parse(row.payload) as IndustryObservation):[];
+   const distributions=buildIndustryDistributions(issuers).filter(item=>item.issuers>=MINIMUM_INDUSTRY_ISSUERS);
+   const statements=distributions.map(item=>gated('INSERT OR REPLACE INTO opportunity_industry_distributions(run_id,generation,key,payload) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?)',[runId,generation,item.key,JSON.stringify(item)]));
+   if(!partition)statements.push(gated('DELETE FROM opportunity_industry_issuers WHERE run_id=? AND generation=? AND EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?)',[runId,generation]));
+   const runScope=partition?null:await d.prepare('SELECT source FROM strategy_runs WHERE id=?').bind(runId).first() as any;
+   const nextPhase=partition?'distributions':String(runScope?.source??'').endsWith('· full')?'issuer_counts':'evaluate';
+   // Re-running the gate with the same token is idempotent, so a large
+   // industry may span several transactions; only the last one checkpoints.
+   for(let start=0;start<statements.length;start+=90){const chunk=[gate,...statements.slice(start,start+90)];if(start+90<statements.length)await d.batch(chunk);else{chunk.push(checkpoint(nextPhase,partition));await d.batch(chunk);}}
+   if(!statements.length)await d.batch([gate,checkpoint(nextPhase,partition)]);
   }else if(phase==='issuer_counts'){
    const countSize=Math.min(size,98),rows=(await d.prepare('SELECT symbol,payload FROM fundamental_snapshots WHERE run_id=? AND symbol>? ORDER BY symbol COLLATE BINARY ASC LIMIT ?').bind(runId,cursor,countSize).all()).results as any[];
    const counts=new Map<number,number>();
@@ -571,21 +600,21 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
    // D1's 100-statement transaction cap even when every target is archived.
    const evalSize=Math.min(49,size),rows=(await d.prepare('SELECT id,symbol,payload,evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol>? ORDER BY symbol COLLATE BINARY ASC LIMIT ?').bind(runId,cursor,evalSize).all()).results as any[];
    const targets=[];
-   for(const raw of rows){const restored=await restoreArchivedRow(raw);const snapshot=applyFinancingRisk(alignSnapshotFinancials(JSON.parse(restored.payload)));targets.push({raw,restored,snapshot,own:peerObservation(snapshot)});}
-   const peerTargets=targets.map((target,index)=>target.own?{index,own:target.own}:null).filter(Boolean) as Array<{index:number;own:PeerObservation}>;
-   const peersByTarget=new Map<number,PeerObservation[]>();
-   const targetJson=JSON.stringify(peerTargets.map(target=>({index:target.index,cik:target.own.cik,sic:target.own.sic,end:target.own.end,revenue:target.own.revenue})));
-   const found=(await d.prepare(`WITH target AS (SELECT json_extract(value,'$.index') AS idx,json_extract(value,'$.cik') AS cik,json_extract(value,'$.sic') AS sic,json_extract(value,'$.end') AS end,json_extract(value,'$.revenue') AS revenue FROM json_each(?)) SELECT target.idx,p.payload FROM target JOIN opportunity_peer_observations p ON p.run_id=? AND p.generation=? AND p.sic=target.sic AND p.cik<>target.cik AND p.revenue>=target.revenue/4 AND p.revenue<=target.revenue*4 AND ABS(julianday(p.end)-julianday(target.end))<=45 ORDER BY target.idx,p.cik`).bind(targetJson,runId,generation).all()).results as any[];
-   for(const item of found){const list=peersByTarget.get(Number(item.idx))??[];list.push(JSON.parse(item.payload));peersByTarget.set(Number(item.idx),list);}
+   for(const raw of rows){const restored=await restoreArchivedRow(raw);const snapshot=ratingInput(JSON.parse(restored.payload));targets.push({raw,restored,snapshot,own:industryObservation(snapshot)});}
+   const keys=[...new Set(targets.flatMap(target=>target.own?industryKeys(target.own):[]))];
+   const distributions=new Map<string,IndustryDistribution>(keys.length?((await d.prepare(`SELECT key,payload FROM opportunity_industry_distributions WHERE run_id=? AND generation=? AND key IN (${keys.map(()=>'?').join(',')})`).bind(runId,generation,...keys).all()).results as any[]).map(row=>[String(row.key),JSON.parse(row.payload)]):[]);
    const ciks=[...new Set(targets.map(target=>Number(target.snapshot.cik)).filter(cik=>Number.isSafeInteger(cik)&&cik>0))];
    const counts=ciks.length?(await d.prepare(`SELECT cik,listing_count AS count FROM opportunity_issuer_listing_counts WHERE run_id=? AND generation=? AND cik IN (${ciks.map(()=>'?').join(',')})`).bind(runId,generation,...ciks).all()).results as any[]:[];
    const classCounts=new Map(counts.map(row=>[Number(row.cik),Number(row.count)]));
    const runScope=await d.prepare('SELECT source FROM strategy_runs WHERE id=?').bind(runId).first() as any,completeListingScope=String(runScope?.source??'').endsWith('· full');
    const writes:any[]=[gate];let changed=0;
-   for(const [index,target] of targets.entries()){
+   for(const target of targets){
     const snapshot=target.snapshot;
     if(completeListingScope&&Number.isSafeInteger(snapshot.cik)&&Number(snapshot.cik)>0)snapshot.issuerCommonListingCount=classCounts.get(Number(snapshot.cik))??0;
-    snapshot.peerContext=peerContext(snapshot,peersByTarget.get(index)??[]);
+    // The saved snapshot carries its industry position, so the evaluation is
+    // reproducible from the snapshot plus the saved distribution.
+    delete snapshot.industryContext;
+    if(target.own){const context=buildIndustryContext(target.own,industryKeys(target.own).flatMap(key=>distributions.get(key)??[]));if(context&&Object.keys(context.metrics).length)snapshot.industryContext=context;}
     let saved:unknown;try{saved=JSON.parse(target.restored.evaluation)?.opportunity}catch{/* repair invalid JSON */}
     if(!isCurrentOpportunityEvaluation(saved)||saved.asOf!==snapshot.asOf||saved.snapshotHash!==opportunitySnapshotHash(snapshot)){
      const evaluation=evaluateSnapshotOpportunity(snapshot);if(!isCurrentOpportunityEvaluation(evaluation))throw Error(`Invalid complete evaluation for ${target.raw.symbol}`);changed++;
@@ -602,6 +631,7 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
     d.prepare('DELETE FROM opportunity_rankings WHERE run_id=? AND EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=? AND j.generation=? AND j.owner=? AND j.batch_token=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?)').bind(runId,runId,generation,owner,batchToken,runId,expected),
     d.prepare(`INSERT INTO opportunity_rankings(run_id,symbol,score,evaluation_hash,rank_position,rubric_hash,rating_tier,data_coverage) SELECT run_id,symbol,json_extract(evaluation,'$.opportunity.score'),json_extract(evaluation,'$.opportunity.evaluationHash'),ROW_NUMBER() OVER (ORDER BY ${ratingOrderSql('evaluation')}),?,${ratingTierSql('evaluation')},json_extract(evaluation,'$.opportunity.dataCoveragePct') FROM fundamental_snapshots WHERE run_id=? AND EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=? AND j.generation=? AND j.owner=? AND j.batch_token=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?)`).bind(rubric,runId,runId,generation,owner,batchToken,runId,expected),
     d.prepare("INSERT OR REPLACE INTO opportunity_rank_versions(run_id,revision,rubric_hash) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=? AND j.generation=? AND j.owner=? AND j.batch_token=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?)").bind(runId,expected,rubric,runId,generation,owner,batchToken,runId,expected),
+    d.prepare("DELETE FROM opportunity_industry_distributions WHERE run_id=? AND generation<>? AND EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=? AND j.generation=? AND j.owner=? AND j.batch_token=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?)").bind(runId,generation,runId,generation,owner,batchToken,runId,expected),
     d.prepare("UPDATE opportunity_evaluation_jobs SET phase='complete',cursor='',owner='',lease_until=0,batch_token='' WHERE run_id=? AND generation=? AND owner=? AND batch_token=? AND expected_revision=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?").bind(runId,generation,owner,batchToken,expected,runId,expected),
    ]);
    void result;invalidateStateCache();
