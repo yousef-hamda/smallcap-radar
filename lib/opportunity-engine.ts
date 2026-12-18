@@ -363,6 +363,7 @@ export function evaluateOpportunity(
     : shell ? 'شركة استحواذ بلا نشاط تشغيلي، لذلك لا تُقيَّم.'
     : snapshot.listingStatus === 'not-confirmed-current' ? 'الإدراج الحالي غير مؤكد، لذلك لا توجد درجة.'
     : !companyShare ? 'نوع الورقة غير معروف، لذلك لا توجد درجة.'
+    : business.kind === 'asset-holding' ? `${Math.round((business.heldShare ?? 0) * 100)}% من أصول الشركة أصول رقمية؛ قيمتها تتبع هذا الأصل ولا يقيسها أي نموذج للشركات، لذلك لا توجد درجة.`
     : business.model === null ? `تصنيف نشاط الشركة لدى SEC غير متاح أو بلا نموذج مناسب؛ البيانات المراجعة ${dataCoveragePct}% من الممكن.${scored ? '' : ' لا توجد درجة.'}`
     : `${RATING_MODEL_LABELS[business.model!]} · ${BUSINESS_KIND_LABELS[business.kind]} · البيانات المتاحة ${dataCoveragePct}% من الممكن.${scored ? ' الدرجة تقيس جودة الشركة وسعرها، وليست احتمال ربح.' : ' البيانات لا تكفي لإعطاء درجة.'}`;
   const requiredFactorsPresent = OPPORTUNITY_SPEC.requiredRankedFactors.every(id => factors.find(factor => factor.id === id)?.complete);

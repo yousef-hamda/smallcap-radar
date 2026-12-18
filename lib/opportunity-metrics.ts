@@ -35,7 +35,7 @@ export type MetricReading={
  /** Piotroski only: how many of the nine checks had data. */
  checks?:{known:number;passed:number;results:Record<string,boolean|null>};
 };
-export type CompanyMetrics={kind:BusinessKind;sic:number|null;model:RatingModelId|null;read:(metric:MetricId)=>MetricReading};
+export type CompanyMetrics={kind:BusinessKind;sic:number|null;model:RatingModelId|null;/** Share of total assets in one held asset class, when reported. */heldShare:number|null;read:(metric:MetricId)=>MetricReading};
 
 const finite=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value);
 const clamp=(value:number,low=0,high=10)=>Math.max(low,Math.min(high,value));
@@ -102,8 +102,14 @@ type Flow={value:number;sources:Provenance[];bounded?:true};
 type Inputs=Partial<Record<'revenue'|'netIncome'|'freeCashFlow'|'operatingCashFlow',Flow>>;
 
 /** Read all ratios of one company. Ratios are computed once, on demand. */
+/** Share of total assets held in one asset class at or above which no company
+ * model applies: the value is the holding, not the business. */
+export const ASSET_HOLDING_SHARE=.5;
+
 export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):CompanyMetrics {
- const {kind,sic}=classifyBusiness(snapshot),facts=usableModelFacts(snapshot),now=facts?.current??{},before=facts?.prior??{};
+ const classified=classifyBusiness(snapshot),facts=usableModelFacts(snapshot),now=facts?.current??{},before=facts?.prior??{},sic=classified.sic;
+ const heldShare=finite(now.digitalAssets)&&finite(now.assets)&&now.assets>0?now.digitalAssets/now.assets:null;
+ const kind:BusinessKind=classified.kind!=='shell'&&heldShare!==null&&heldShare>=ASSET_HOLDING_SHARE?'asset-holding':classified.kind;
  const cite=(...ids:ModelFactId[])=>facts?[modelFactsSource(facts,ids)]:[];
  const missing=(reason:MetricReasonCode='missing-value',input?:string):MetricReading=>({value:null,sources:[],reason,...(input?{input}:{})});
  const observed=(value:number,sources:Provenance[],extra:Partial<MetricReading>={}):MetricReading=>Number.isFinite(value)?{value,sources,...extra}:missing('invalid-value');
@@ -135,7 +141,7 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
  // Two loss signals select the loss model: a net loss with cash flowing out.
  const operatingLoss=finite(now.operatingIncome)&&now.operatingIncome<0;
  const lossMaking=netIncome?netIncome.value<0&&(!cashFlow||cashFlow.value<0):operatingLoss||(!!cashFlow&&cashFlow.value<0);
- const model:RatingModelId|null=kind==='operating'?lossMaking?'loss-making':'operating':kind==='shell'||kind==='unclassified'?null:kind;
+ const model:RatingModelId|null=kind==='operating'?lossMaking?'loss-making':'operating':kind==='shell'||kind==='asset-holding'||kind==='unclassified'?null:kind;
  /** No sales, a loss and cash going out: ratios to sales do not exist, and that
   * absence is the finding. They are graded zero instead of left out. */
  const preRevenue=(revenue?revenue.value<=0:!finite(now.grossProfit)&&!finite(now.costOfRevenue)&&!finite(snapshot.revenue))&&!!netIncome&&netIncome.value<0&&!!cashFlow&&cashFlow.value<0;
@@ -334,7 +340,7 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
   return failed>=0?missing(items[failed].reason!,keys[failed]):{value:null,grade:calculate(...items.map(item=>item.value!)),sources:keys.map(key=>snapshot.provenance[key])};
  };
  const known=new Map<MetricId,MetricReading>();
- return {kind,sic,model,read:metric=>{let reading=known.get(metric);if(!reading){reading=readers[metric]();known.set(metric,reading);}return reading;}};
+ return {kind,sic,model,heldShare,read:metric=>{let reading=known.get(metric);if(!reading){reading=readers[metric]();known.set(metric,reading);}return reading;}};
 }
 
 export const PIOTROSKI_CHECKS={
@@ -371,7 +377,7 @@ function piotroski(facts:SecModelFacts|null,snapshot:Snapshot,cite:(...ids:Model
 export function industryObservation(snapshot:Snapshot):IndustryObservation|null {
  if(!operatingIssuerMetricsApplicable(snapshot)||!Number.isSafeInteger(snapshot.cik)||snapshot.cik!<=0)return null;
  const metrics=readCompanyMetrics(snapshot),facts=usableModelFacts(snapshot);
- if(metrics.sic===null||metrics.model===null||metrics.kind==='shell'||metrics.kind==='unclassified'||!facts)return null;
+ if(metrics.sic===null||metrics.model===null||metrics.kind==='shell'||metrics.kind==='asset-holding'||metrics.kind==='unclassified'||!facts)return null;
  const values:IndustryObservation['metrics']={};
  for(const {metric} of peerMetricsForFamily(metrics.kind)){
   const reading=metrics.read(metric);

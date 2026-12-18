@@ -571,6 +571,8 @@ const INSTANT_TAGS = {
   currentLiabilities: ['LiabilitiesCurrent', 'CurrentLiabilities'],
   longTermDebt: ['LongTermDebtNoncurrent', 'LongTermDebtAndCapitalLeaseObligations', 'LongTermDebt', 'BorrowingsNoncurrent', 'LongtermBorrowings'],
   cash: CASH_TAGS,
+  /** Digital assets at fair value (ASU 2023-08); identifies asset-holding companies. */
+  digitalAssets: ['CryptoAssetFairValue', 'CryptoAssetFairValueNoncurrent'],
   shortTermInvestments: ['ShortTermInvestments', 'MarketableSecuritiesCurrent', 'AvailableForSaleSecuritiesDebtSecuritiesCurrent', 'DebtSecuritiesAvailableForSaleCurrent', 'HeldToMaturitySecuritiesCurrent'],
   deposits: ['Deposits', 'DepositsFromCustomers'],
   loans: ['FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss', 'LoansAndLeasesReceivableNetReportedAmount', 'FinancingReceivableAfterAllowanceForCreditLoss', 'LoansAndLeasesReceivableNetOfDeferredIncome', 'FinancingReceivableExcludingAccruedInterestBeforeAllowanceForCreditLoss', 'NotesReceivableNet', 'LoansAndAdvancesToCustomers'],

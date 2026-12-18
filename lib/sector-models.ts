@@ -2,13 +2,15 @@ import type {OpportunityFactorId} from './opportunity-spec';
 
 /** Which financial model fits a company. Chosen only from the SEC SIC code;
  * quote-vendor sector labels are not classification evidence. */
-export type BusinessKind='operating'|'bank'|'insurer'|'reit'|'utility'|'financial'|'shell'|'unclassified';
+/** 'asset-holding': most of the balance sheet is one held asset class (today:
+ * digital assets reported under ASU 2023-08). No company model measures that. */
+export type BusinessKind='operating'|'bank'|'insurer'|'reit'|'utility'|'financial'|'shell'|'asset-holding'|'unclassified';
 /** Operating companies split again by their own results, not by industry. */
 export type RatingModelId='operating'|'loss-making'|'bank'|'insurer'|'reit'|'utility'|'financial';
-export type PeerFamily=Exclude<BusinessKind,'shell'|'unclassified'>;
+export type PeerFamily=Exclude<BusinessKind,'shell'|'asset-holding'|'unclassified'>;
 export type Curve=ReadonlyArray<readonly [number,number]>;
 
-export const BUSINESS_KIND_LABELS:Record<BusinessKind,string>={operating:'شركة تشغيلية',bank:'بنك',insurer:'شركة تأمين',reit:'صندوق استثمار عقاري',utility:'شركة مرافق',financial:'خدمات مالية وعقارية',shell:'شركة استحواذ بلا نشاط',unclassified:'نشاط غير مصنف'};
+export const BUSINESS_KIND_LABELS:Record<BusinessKind,string>={operating:'شركة تشغيلية',bank:'بنك',insurer:'شركة تأمين',reit:'صندوق استثمار عقاري',utility:'شركة مرافق',financial:'خدمات مالية وعقارية',shell:'شركة استحواذ بلا نشاط','asset-holding':'شركة تحتفظ بأصل واحد',unclassified:'نشاط غير مصنف'};
 export const RATING_MODEL_LABELS:Record<RatingModelId,string>={operating:'نموذج الشركات التشغيلية',  'loss-making':'نموذج الشركات الخاسرة',bank:'نموذج البنوك',insurer:'نموذج شركات التأمين',reit:'نموذج صناديق العقار',utility:'نموذج المرافق',financial:'نموذج الخدمات المالية والعقارية'};
 
 export function businessKindForSic(sic:number|null|undefined):BusinessKind {

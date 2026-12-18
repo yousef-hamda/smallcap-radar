@@ -234,3 +234,12 @@ test('scan clock: split evidence fetched during the stage makes dilution observa
  const unsure=reviewShareSplits(row(scanEvidenceAsOf(stage,fetched)),null,'2025-06-01','2026-10-02',history);
  assert.equal(hasVerifiedShareRatio(unsure),false,'missing split events are never read as none');
 });
+
+test('asset-holding companies: a balance sheet mostly in digital assets gets no company score',()=>{
+ const holder=company({sic:6199,cap:2000,current:{revenue:600,netIncome:500,assets:2000,equity:1900,digitalAssets:1800},prior:{revenue:100,netIncome:20}});
+ const result=evaluateOpportunity(holder);
+ assert.equal(result.businessKind,'asset-holding');assert.equal(result.ratingModel,null);assert.equal(result.ratingStatus,'insufficient');assert.equal(result.score,0);assert.match(result.ratingNote,/90% من أصول الشركة أصول رقمية/);
+ assert.equal(industryObservation(holder),null,'it is not a peer of the companies either');
+ const small=company({sic:6199,cap:2000,current:{revenue:600,netIncome:150,assets:2000,equity:900,digitalAssets:200},prior:{revenue:500,netIncome:120}});
+ assert.equal(evaluateOpportunity(small).businessKind,'financial','a minor holding does not change the model');
+});

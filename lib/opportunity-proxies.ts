@@ -47,7 +47,7 @@ const shown=(value:number)=>Number(value.toPrecision(8));
  * adequate peer group the fixed standard is the whole grade. */
 function gradeComponent(spec:ComponentSpec,reading:MetricReading,snapshot:Snapshot,metrics:CompanyMetrics,blocked:boolean):Graded {
  const absolute=reading.grade??(reading.value!==null&&spec.curve?gradeOnCurve(spec.curve,reading.value):null);
- const peer=absolute!==null&&spec.peer&&spec.curve&&reading.grade===undefined&&!reading.bounded&&reading.value!==null&&metrics.sic!==null&&metrics.kind!=='shell'&&metrics.kind!=='unclassified'
+ const peer=absolute!==null&&spec.peer&&spec.curve&&reading.grade===undefined&&!reading.bounded&&reading.value!==null&&metrics.sic!==null&&metrics.kind!=='shell'&&metrics.kind!=='asset-holding'&&metrics.kind!=='unclassified'
   ?industryGrade(snapshot.industryContext,metrics.kind,metrics.sic,spec.metric,reading.value,curveDirection(spec.curve)===1):null;
  return {spec,reading,absolute,peer,blocked,grade:blocked||absolute===null?null:peer?(absolute+peer.grade)/2:absolute};
 }

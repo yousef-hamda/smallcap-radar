@@ -26,7 +26,7 @@ export const SEC_CONCEPT_ALLOWLIST={
   'CommonStockSharesOutstanding','CommonStockSharesIssued','EntityCommonStockSharesOutstanding','EntityPublicFloat','NumberOfSharesOutstanding','NumberOfSharesIssued','AdjustedWeightedAverageShares','WeightedAverageShares','BasicEarningsLossPerShare','DilutedEarningsLossPerShare',
  ]),
  patterns:[
-  /^LongTermDebt/,/^LongTermNotes/,/^LoansAndLeasesReceivable/,/^FinancingReceivable.*Net/,/^ProvisionFor(?:Loan|Lease|Credit|Other)/,/^InterestExpense/,/^Interest(?:AndDividend|AndFee)Income/,
+  /^LongTermDebt/,/^LongTermNotes/,/^LoansAndLeasesReceivable/,/^FinancingReceivable.*Net/,/^ProvisionFor(?:Loan|Lease|Credit|Other)/,/^CryptoAssetFairValue/,/^InterestExpense/,/^Interest(?:AndDividend|AndFee)Income/,
   /^RevenueFromContractWithCustomer/,/^SalesRevenue/,/^CostOfGoodsAndServicesSold/,/^NetCashProvidedByUsedIn/,/^PaymentsToAcquirePropertyPlantAndEquipment/,/^PaymentsToAcquireProductiveAssets$/,/^PurchaseOfPropertyPlantAndEquipment/,/^PaymentsOfDividends/,/^DividendsPaid/,
   /^Depreciation/,/^AmortizationOfIntangibleAssets$/,/^RealEstate/,/^GainLossOnSale/,/^GainsLossesOnSalesOfInvestmentRealEstate/,/^ImpairmentOfRealEstate/,/^MarketableSecurities/,/^AvailableForSaleSecurities(?:DebtSecurities)?(?:Current)?$/,
   /^WeightedAverageNumberOf.*Shares/,/^EarningsPerShare/,/^IncomeLossFromContinuingOperations/,/^ExpenseFrom(?:Equitysettled)?Sharebased/i,/^ShareBasedCompensationArrangementByShareBasedPaymentAwardEquityInstrumentsOtherThanOptionsTotalCompensation/,
