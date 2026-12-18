@@ -1,5 +1,6 @@
 import {restoreArchivedRow,archivedWriteStatements} from './snapshot-archive';
-import {compactRadarSnapshot,compactRadarEvaluation} from './compact-radar';
+import {compactRadarSnapshot,compactRadarEvaluation,radarCard} from './compact-radar';
+import {RATING_TIER,compareRatings,type RatingStatus} from './rating-status';
 import {env} from 'cloudflare:workers';
 import type {Snapshot} from './engine';
 import {opportunitySnapshotHash,isCurrentOpportunityEvaluation, type OpportunityEvaluation} from './opportunity-engine';
@@ -61,7 +62,7 @@ export async function ensureSchema(){
  schemaPromise=(async()=>{const d=db();await d.batch([
   d.prepare("CREATE TABLE IF NOT EXISTS strategy_runs (id TEXT PRIMARY KEY NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, status TEXT NOT NULL, source TEXT NOT NULL, stage INTEGER NOT NULL DEFAULT 0, offset INTEGER NOT NULL DEFAULT 0, processed INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, universe_total INTEGER NOT NULL DEFAULT 0, screened_out INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, quote_coverage INTEGER NOT NULL DEFAULT 0, sec_requests INTEGER NOT NULL DEFAULT 0, sec_success INTEGER NOT NULL DEFAULT 0, sec_failed INTEGER NOT NULL DEFAULT 0, fundamental_coverage INTEGER NOT NULL DEFAULT 0, error TEXT, universe TEXT, strategy_hash TEXT NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0, retry_queue TEXT NOT NULL DEFAULT '[]', notification_sent_at TEXT)"),
   d.prepare("CREATE TABLE IF NOT EXISTS fundamental_snapshots (id TEXT PRIMARY KEY NOT NULL, run_id TEXT NOT NULL, symbol TEXT NOT NULL, as_of TEXT NOT NULL, payload TEXT NOT NULL, evaluation TEXT NOT NULL, FOREIGN KEY (run_id) REFERENCES strategy_runs(id))"),
-  d.prepare("CREATE TABLE IF NOT EXISTS opportunity_rankings (run_id TEXT NOT NULL,symbol TEXT NOT NULL,score REAL NOT NULL,evaluation_hash TEXT NOT NULL,rank_position INTEGER NOT NULL,rubric_hash TEXT NOT NULL,research_fit INTEGER NOT NULL DEFAULT 0,research_fit_financing_pass INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(run_id,symbol))"),
+  d.prepare("CREATE TABLE IF NOT EXISTS opportunity_rankings (run_id TEXT NOT NULL,symbol TEXT NOT NULL,score REAL NOT NULL,evaluation_hash TEXT NOT NULL,rank_position INTEGER NOT NULL,rubric_hash TEXT NOT NULL,research_fit INTEGER NOT NULL DEFAULT 0,research_fit_financing_pass INTEGER NOT NULL DEFAULT 0,rating_tier INTEGER NOT NULL DEFAULT 0,data_coverage REAL,card TEXT,PRIMARY KEY(run_id,symbol))"),
   d.prepare("CREATE INDEX IF NOT EXISTS opportunity_rank_position_idx ON opportunity_rankings(run_id,rank_position)"),
   d.prepare("CREATE TABLE IF NOT EXISTS opportunity_rank_projection_versions (run_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,rubric_hash TEXT NOT NULL,projection_version TEXT NOT NULL,cursor_rank_position INTEGER NOT NULL DEFAULT 0,complete INTEGER NOT NULL DEFAULT 0)"),
   d.prepare("CREATE TABLE IF NOT EXISTS opportunity_rank_projection_leases (run_id TEXT PRIMARY KEY,owner TEXT NOT NULL,lease_until INTEGER NOT NULL)"),
@@ -103,6 +104,12 @@ export async function ensureSchema(){
   d.prepare("CREATE INDEX IF NOT EXISTS idx_radar_sessions_expiry ON radar_sessions(expires_at)")
   ,d.prepare("CREATE TABLE IF NOT EXISTS bulk_fundamentals (run_id TEXT NOT NULL, cik INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(run_id,cik))"),
   d.prepare("CREATE TABLE IF NOT EXISTS company_facts_outcomes (run_id TEXT NOT NULL,cik INTEGER NOT NULL,state TEXT NOT NULL,attempt INTEGER NOT NULL DEFAULT 0,last_error TEXT,updated_at TEXT NOT NULL,PRIMARY KEY(run_id,cik))"),
+  // Results scoreboard: integers and rank keys keep a day near 0.4 MB.
+  d.prepare("CREATE TABLE IF NOT EXISTS scoreboard_lists (id INTEGER PRIMARY KEY,market_date TEXT UNIQUE NOT NULL,published_at TEXT NOT NULL,run_id TEXT NOT NULL,revision INTEGER NOT NULL,rubric_hash TEXT NOT NULL,total INTEGER NOT NULL,rated INTEGER NOT NULL,partial INTEGER NOT NULL,insufficient INTEGER NOT NULL,not_rated INTEGER NOT NULL,entry_date TEXT)"),
+  d.prepare("CREATE TABLE IF NOT EXISTS scoreboard_rows (list_id INTEGER NOT NULL,rank INTEGER NOT NULL,symbol TEXT NOT NULL,tier INTEGER NOT NULL,score_x100 INTEGER,coverage_x10 INTEGER,close REAL,close_day INTEGER,PRIMARY KEY(list_id,rank)) WITHOUT ROWID"),
+  d.prepare("CREATE TABLE IF NOT EXISTS scoreboard_horizons (list_id INTEGER NOT NULL,horizon INTEGER NOT NULL,target_date TEXT NOT NULL,spy_bp INTEGER NOT NULL,cursor_rank INTEGER NOT NULL DEFAULT 0,retry_after INTEGER NOT NULL DEFAULT 0,summary TEXT,PRIMARY KEY(list_id,horizon)) WITHOUT ROWID"),
+  d.prepare("CREATE TABLE IF NOT EXISTS scoreboard_outcomes (list_id INTEGER NOT NULL,horizon INTEGER NOT NULL,rank INTEGER NOT NULL,return_bp INTEGER,reason INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(list_id,horizon,rank)) WITHOUT ROWID"),
+  ...['rows','outcomes'].flatMap(table=>['UPDATE','DELETE'].map(operation=>d.prepare(`CREATE TRIGGER IF NOT EXISTS scoreboard_${table}_no_${operation.toLowerCase()} BEFORE ${operation} ON scoreboard_${table} BEGIN SELECT RAISE(ABORT,'scoreboard records are append-only'); END`))),
   d.prepare("CREATE TABLE IF NOT EXISTS request_rate_limits (bucket TEXT PRIMARY KEY NOT NULL,requests INTEGER NOT NULL,expires_at INTEGER NOT NULL)")
  ]);
  for(const [name,definition] of Object.entries({
@@ -120,10 +127,17 @@ export async function ensureSchema(){
  }))await ensureColumn(d,'strategy_runs',name,definition);
  await ensureColumn(d,'opportunity_rankings','research_fit','research_fit INTEGER NOT NULL DEFAULT 0');
  await ensureColumn(d,'opportunity_rankings','research_fit_financing_pass','research_fit_financing_pass INTEGER NOT NULL DEFAULT 0');
+ // Constant-default and nullable columns are metadata-only in SQLite: no row of
+ // the multi-gigabyte database is rewritten. Older releases keep tier 0 (their
+ // evaluations carry no status and read as rated) and a null card.
+ await ensureColumn(d,'opportunity_rankings','rating_tier','rating_tier INTEGER NOT NULL DEFAULT 0');
+ await ensureColumn(d,'opportunity_rankings','data_coverage','data_coverage REAL');
+ await ensureColumn(d,'opportunity_rankings','card','card TEXT');
  await ensureColumn(d,'opportunity_rank_projection_versions','cursor_rank_position','cursor_rank_position INTEGER NOT NULL DEFAULT 0');
  await ensureColumn(d,'opportunity_rank_projection_versions','complete','complete INTEGER NOT NULL DEFAULT 0');
  await ensureColumn(d,'opportunity_evaluation_jobs','error','error TEXT');
  await d.prepare("CREATE INDEX IF NOT EXISTS opportunity_research_fit_idx ON opportunity_rankings(run_id,research_fit,research_fit_financing_pass DESC,rank_position)").run();
+ await d.prepare("CREATE INDEX IF NOT EXISTS opportunity_rank_tier_idx ON opportunity_rankings(run_id,rating_tier,rank_position)").run();
  await ensureColumn(d,'push_subscriptions','owner',"owner TEXT NOT NULL DEFAULT ''");
  const compacted=await d.prepare("SELECT id FROM diag WHERE stage='compact-history-v1' LIMIT 1").first();
  if(!compacted){
@@ -140,6 +154,20 @@ export async function ensureSchema(){
 export async function migrateCompatibleAcquisitionRuns() {
  await db().prepare("UPDATE strategy_runs SET strategy_hash=? WHERE strategy_hash IN ('UNIFIED_OPPORTUNITY:e723dd3c','UNIFIED_OPPORTUNITY:ba63f113','UNIFIED_OPPORTUNITY:91920a00','UNIFIED_OPPORTUNITY:42c3b090','UNIFIED_OPPORTUNITY:f7c5745f','UNIFIED_OPPORTUNITY:d21f9710') AND (source LIKE 'Bulk Quotes/SEC Frames + Opportunity SEC v13%' OR source LIKE 'Bulk Quotes/SEC Frames + Opportunity SEC v14%') AND status IN ('running','partial') AND stage<13").bind(currentHash()).run();
 }
+/** `compareRatings` in SQL: tier, then score, then symbol. A status this build
+ * does not know sorts last instead of posing as a complete rating. */
+export const ratingTierSql=(evaluation:string)=>`CASE COALESCE(json_extract(${evaluation},'$.opportunity.ratingStatus'),'rated') ${Object.entries(RATING_TIER).map(([status,tier])=>`WHEN '${status}' THEN ${tier}`).join(' ')} ELSE ${RATING_TIER['not-rated']} END`;
+export const ratingOrderSql=(evaluation:string)=>`${ratingTierSql(evaluation)},json_extract(${evaluation},'$.opportunity.score') DESC,symbol COLLATE BINARY ASC`;
+/** Which standings a list shows. `scored` is rated plus partial: rows with a number. */
+export type RatingFilter='scored'|'insufficient'|'not-rated'|'all';
+const ratingFilterSql:Record<RatingFilter,string>={all:'',scored:` AND r.rating_tier<=${RATING_TIER.partial}`,insufficient:` AND r.rating_tier=${RATING_TIER.insufficient}`,'not-rated':` AND r.rating_tier=${RATING_TIER['not-rated']}`};
+/** Every listing falls in exactly one standing, so these always add up to the total. */
+async function readRatingCounts(runId:string){
+ const rows=(await db().prepare('SELECT rating_tier AS tier,COUNT(*) AS count FROM opportunity_rankings INDEXED BY opportunity_rank_tier_idx WHERE run_id=? GROUP BY rating_tier').bind(runId).all()).results as any[];
+ return Object.fromEntries((Object.keys(RATING_TIER) as RatingStatus[]).map(status=>[status,Number(rows.find(row=>Number(row.tier)===RATING_TIER[status])?.count??0)])) as Record<RatingStatus,number>;
+}
+// Never read `universe` (a whole directory on old runs) or the full retry queue.
+const RUN_COLUMNS='id,created_at,updated_at,status,source,stage,offset,processed,total,universe_total,screened_out,failed,quote_coverage,sec_requests,sec_success,sec_failed,fundamental_coverage,error,strategy_hash,lease_until,directory_version,frames_retry_count,notification_sent_at,json_array_length(retry_queue) AS retryPending';
 export const currentHash=()=>`${OPPORTUNITY_SPEC.id}:${opportunitySpecHash()}`;
 export async function readRankReleaseIdentity(runId:string,expectedToken?:string) {
  const row=await db().prepare('SELECT v.revision,v.rubric_hash,COALESCE(r.revision,0) AS current_revision FROM opportunity_rank_versions v LEFT JOIN opportunity_rating_versions r ON r.run_id=v.run_id WHERE v.run_id=?').bind(runId).first() as any;
@@ -252,8 +280,13 @@ export async function publishRunAggregatesBatch(runId:string,batchSize=100){
   let cursor=String(progress?.cursor_symbol??'');
   const next=(await d.prepare('SELECT symbol,payload,evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol>? ORDER BY symbol COLLATE BINARY ASC LIMIT ?').bind(runId,cursor,size+1).all()).results as any[],rows=next.slice(0,size),done=next.length<=size;
   const coverageFields=Object.keys(state.coverage.fields);
+  // This pass already holds each parsed row, so the list cards cost no extra read.
+  // They live with the rank rows: a new release deletes both together. Archived
+  // rows hold only a summary and keep the slower full read.
+  const cards:Array<[string,string]>=[];
   for(const row of rows){
    const payload=JSON.parse(String(row.payload)),opportunity=JSON.parse(String(row.evaluation))?.opportunity??{},factors=Array.isArray(opportunity.factors)?opportunity.factors:[],checks=Array.isArray(opportunity.checks)?opportunity.checks:[];
+   if(!payload.__archiveId&&opportunity.factors)cards.push([row.symbol,radarCard(payload,opportunity)]);
    state.summary.total++;state.coverage.total++;
    if(opportunity.state==='ranked')state.summary.opportunityRanked++;else if(opportunity.state==='needs-research')state.summary.opportunityNeedsResearch++;else if(opportunity.state==='excluded')state.summary.opportunityExcluded++;
    if(factors.some((factor:any)=>factor.evidenced===true||factor.evidenced===1))state.summary.opportunityWithEvidence++;
@@ -264,6 +297,9 @@ export async function publishRunAggregatesBatch(runId:string,batchSize=100){
    for(const key of coverageFields)if(typeof payload[key]==='number')state.coverage.fields[key]++;
   }
   for(const factor of OPPORTUNITY_SPEC.factors)if(!state.factorSeen[factor.id])state.summary.opportunityFactorIncomplete[factor.id]=state.summary.total;
+  // The materialized list is looked up by key. Joining it directly would compare
+  // every ranked row with every card, seconds per batch on a full directory.
+  if(cards.length)await d.prepare("WITH c(symbol,card) AS MATERIALIZED (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)) UPDATE opportunity_rankings SET card=(SELECT card FROM c WHERE c.symbol=opportunity_rankings.symbol) WHERE run_id=? AND symbol IN (SELECT symbol FROM c) AND EXISTS(SELECT 1 FROM opportunity_rank_versions v LEFT JOIN opportunity_rating_versions rv ON rv.run_id=v.run_id WHERE v.run_id=? AND v.revision=? AND v.rubric_hash=? AND COALESCE(rv.revision,0)=?)").bind(JSON.stringify(cards),runId,runId,revision,rubric,revision).run();
   cursor=String(rows.at(-1)?.symbol??cursor);
   const update=await d.prepare('UPDATE opportunity_run_aggregates SET cursor_symbol=?,complete=?,summary_json=?,coverage_json=?,lease_until=? WHERE run_id=? AND owner=? AND revision=? AND rubric_hash=? AND EXISTS(SELECT 1 FROM opportunity_rank_versions v LEFT JOIN opportunity_rating_versions rv ON rv.run_id=v.run_id WHERE v.run_id=? AND v.revision=? AND v.rubric_hash=? AND COALESCE(rv.revision,0)=?) RETURNING run_id').bind(cursor,done?1:0,JSON.stringify(state),JSON.stringify({...state.coverage,runId}),Date.now()+180_000,runId,owner,revision,rubric,runId,revision,rubric,revision).first() as any;
   if(!update)throw Object.assign(Error('تغيّرت نسخة التقييم أثناء تجهيز ملخص البيانات؛ أعد المحاولة.'),{status:409});
@@ -276,9 +312,9 @@ async function readRunAggregates(runId:string,revision:number){
  try{const state=JSON.parse(row.summary_json);return {summary:state.summary,coverage:JSON.parse(row.coverage_json)}}catch{return null;}
 }
 
-export async function readState(options:{strategy?:'opportunity'|'favorites';opportunityState?:'ranked'|'needs-research'|'excluded'|'all';researchFit?:boolean;limit?:number;offset?:number;owner?:string;query?:string;runId?:string;releaseToken?:string;view?:'compact'}={}){await ensureSchema();const d=db();const cacheKey=JSON.stringify([currentHash(),opportunitySpecHash(),options.strategy||'opportunity',options.opportunityState||'ranked',options.researchFit===true,options.owner||'',options.query||'',options.limit??150,options.offset??0,options.runId,options.releaseToken,options.view]);
+export async function readState(options:{strategy?:'opportunity'|'favorites';opportunityState?:'ranked'|'needs-research'|'excluded'|'all';researchFit?:boolean;rating?:RatingFilter;limit?:number;offset?:number;owner?:string;query?:string;runId?:string;releaseToken?:string;view?:'compact'}={}){await ensureSchema();const d=db();const cacheKey=JSON.stringify([currentHash(),opportunitySpecHash(),options.strategy||'opportunity',options.opportunityState||'ranked',options.researchFit===true,options.rating??'all',options.owner||'',options.query||'',options.limit??150,options.offset??0,options.runId,options.releaseToken,options.view]);
  if(options.runId&&options.releaseToken)await readRankReleaseIdentity(options.runId,options.releaseToken);
- const cached=stateCache.get(cacheKey);if(cached&&cached.expiresAt>Date.now())return cached.value;if(cached)stateCache.delete(cacheKey);const active=await d.prepare("SELECT * FROM strategy_runs WHERE strategy_hash=? ORDER BY CASE WHEN source LIKE 'Bulk Quotes/%' AND status IN ('running','partial') AND stage<13 THEN 0 ELSE 1 END,updated_at DESC,created_at DESC LIMIT 1").bind(currentHash()).first();
+ const cached=stateCache.get(cacheKey);if(cached&&cached.expiresAt>Date.now())return cached.value;if(cached)stateCache.delete(cacheKey);const active=await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs WHERE strategy_hash=? ORDER BY CASE WHEN source LIKE 'Bulk Quotes/%' AND status IN ('running','partial') AND stage<13 THEN 0 ELSE 1 END,updated_at DESC,created_at DESC LIMIT 1`).bind(currentHash()).first();
  // A quick sample may be newer than a full scan. It must not silently replace
  // the user's main result set; prefer the newest full-market snapshot whenever
  // one has produced rows, then fall back to the newest available run.
@@ -286,16 +322,16 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
  // result set with its still-enriching (and therefore often empty) rows.
  // Prefer the newest completed/partial market run; only fall back to running
  // when no finished result exists yet (first-ever scan).
- const finished=await d.prepare("SELECT * FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1").first();
- const running=await d.prepare("SELECT * FROM strategy_runs WHERE status='running' AND processed>0 AND strategy_hash=? ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1").bind(currentHash()).first();
- const fallback=finished?null:await d.prepare("SELECT * FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1").first();
- const pinned=options.runId?await d.prepare("SELECT * FROM strategy_runs WHERE id=? AND status IN ('complete','partial') AND (stage>=13 OR source='import')").bind(options.runId).first():null;
+ const finished=await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).first();
+ const running=await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs WHERE status='running' AND processed>0 AND strategy_hash=? ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).bind(currentHash()).first();
+ const fallback=finished?null:await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).first();
+ const pinned=options.runId?await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs WHERE id=? AND status IN ('complete','partial') AND (stage>=13 OR source='import')`).bind(options.runId).first():null;
  if(options.runId&&!pinned)throw Object.assign(Error('جولة التقييم المطلوبة غير متاحة كنسخة مكتملة.'),{status:409});
  // Keep showing the last published ratings while a newer finished scan is still
  // being rated for the first time. Its own date is displayed, so older data is
  // never called new. A published release that changed still refuses reads.
  const neverPublished=!pinned&&finished&&!await d.prepare('SELECT 1 FROM opportunity_rank_versions WHERE run_id=?').bind(finished.id).first();
- const published=neverPublished?await d.prepare("SELECT r.* FROM strategy_runs r JOIN opportunity_rank_versions v ON v.run_id=r.id LEFT JOIN opportunity_rating_versions rv ON rv.run_id=r.id WHERE r.status IN ('complete','partial') AND r.stage>=13 AND r.source LIKE '%· full' AND v.rubric_hash=? AND v.revision=COALESCE(rv.revision,0) ORDER BY r.updated_at DESC,r.created_at DESC LIMIT 1").bind(opportunitySpecHash()).first():null;
+ const published=neverPublished?await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r JOIN opportunity_rank_versions v ON v.run_id=r.id LEFT JOIN opportunity_rating_versions rv ON rv.run_id=r.id WHERE r.status IN ('complete','partial') AND r.stage>=13 AND r.source LIKE '%· full' AND v.rubric_hash=? AND v.revision=COALESCE(rv.revision,0) ORDER BY r.updated_at DESC,r.created_at DESC LIMIT 1`).bind(opportunitySpecHash()).first():null;
  const latest=pinned||published||finished||fallback||running;
  const currentData=!!latest&&latest.strategy_hash===currentHash();
  const strategy=options.strategy==='favorites'?'favorites':'opportunity';
@@ -327,6 +363,7 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
  }
  const portfolioCount=options.owner?Number((await d.prepare("SELECT COUNT(*) AS count FROM (SELECT symbol FROM portfolio_transactions WHERE owner=? GROUP BY symbol HAVING SUM(CASE side WHEN 'buy' THEN quantity ELSE -quantity END)>0.00000001)").bind(options.owner).first() as any)?.count||0):0;
  const exactRowCount=latest?Number((await d.prepare('SELECT COUNT(*) AS total FROM fundamental_snapshots WHERE run_id=?').bind(latest.id).first() as any)?.total??0):0;
+ const ratings=latest?await readRatingCounts(String(latest.id)):null;
  const aggregateCacheKey=`${latest?.id??''}:${release?.revision??0}:${opportunitySpecHash()}`;
  const durableAggregates=currentEvaluation&&release?await readRunAggregates(String(latest.id),Number(release.revision)):null;
  let summaryRow=durableAggregates?.summary??(currentEvaluation&&exactRowCount<=500?runSummaryCache.get(aggregateCacheKey):null);
@@ -349,17 +386,24 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
   // Current-run evaluations already have the active strategy hash. Filter,
   // sort, and page in SQLite rather than loading the full market universe into
   // the Worker for every page request.
-  const requested=options.opportunityState??'ranked';
-  queryForPage=`WITH ranked AS (SELECT s.payload,s.evaluation,s.symbol,r.rank_position FROM fundamental_snapshots s JOIN opportunity_rankings r ON r.run_id=s.run_id AND r.symbol=s.symbol WHERE s.run_id=?) SELECT payload,evaluation,rank_position FROM ranked WHERE (?='' OR instr(lower(symbol),?)>0 OR instr(lower(json_extract(payload,'$.name')),?)>0)`;
-  queryForPage+=` AND (?='all' OR json_extract(evaluation,'$.opportunity.state')=? OR json_extract(evaluation,'$.opportunity.researchState')=?) ORDER BY rank_position LIMIT ? OFFSET ?`;
-  queryParams=[...params,requested,requested,requested,limit+1,offset];
+  const requested=options.opportunityState??'ranked',rating=options.rating??'all',ratingSql=ratingFilterSql[rating];
+  // A saved card replaces the source payload and the full evaluation, which are
+  // read only for rows published before cards existed.
+  const columns=options.view==='compact'?'CASE WHEN r.card IS NULL THEN s.payload END AS payload,CASE WHEN r.card IS NULL THEN s.evaluation END AS evaluation,r.card,r.rank_position':'s.payload,s.evaluation,r.rank_position';
+  const searchSql=`(?='' OR instr(lower(r.symbol),?)>0 OR instr(lower(COALESCE(json_extract(r.card,'$.snapshot.name'),json_extract(s.payload,'$.name'))),?)>0)`;
+  queryForPage=`SELECT ${columns} FROM opportunity_rankings r INDEXED BY opportunity_rank_position_idx JOIN fundamental_snapshots s ON s.run_id=r.run_id AND s.symbol=r.symbol WHERE r.run_id=?${ratingSql} AND ${searchSql}`;
+  queryParams=[...params];
+  // Every current evaluation is in state `ranked`, so that filter selects all rows.
+  if(requested!=='all'&&requested!=='ranked'){queryForPage+=` AND (json_extract(s.evaluation,'$.opportunity.state')=? OR json_extract(s.evaluation,'$.opportunity.researchState')=?)`;queryParams.push(requested,requested);}
+  queryForPage+=' ORDER BY r.rank_position LIMIT ? OFFSET ?';queryParams.push(limit+1,offset);
   if(options.researchFit===true&&strategy==='opportunity'){
-   queryForPage=`SELECT s.payload,s.evaluation,r.rank_position FROM opportunity_rankings r INDEXED BY opportunity_research_fit_idx JOIN fundamental_snapshots s ON s.run_id=r.run_id AND s.symbol=r.symbol WHERE r.run_id=? AND r.research_fit=1 AND (?='' OR instr(lower(s.symbol),?)>0 OR instr(lower(json_extract(s.payload,'$.name')),?)>0) ORDER BY r.research_fit_financing_pass DESC,r.rank_position LIMIT ? OFFSET ?`;
+   queryForPage=`SELECT ${columns} FROM opportunity_rankings r INDEXED BY opportunity_research_fit_idx JOIN fundamental_snapshots s ON s.run_id=r.run_id AND s.symbol=r.symbol WHERE r.run_id=? AND r.research_fit=1${ratingSql} AND ${searchSql} ORDER BY r.rank_position LIMIT ? OFFSET ?`;
    queryParams=[latest.id,search,search,search,limit+1,offset];
   } else if (!search && (requested==='all'||requested==='ranked')) {
    // Every record has a canonical numeric rank; research eligibility is a
    // separate status and remains visible in each evaluation.
-   queryForPage=`SELECT s.payload,s.evaluation,r.rank_position FROM (SELECT run_id,symbol,rank_position FROM opportunity_rankings INDEXED BY opportunity_rank_position_idx WHERE run_id=? ORDER BY rank_position LIMIT ? OFFSET ?) r JOIN fundamental_snapshots s ON s.run_id=r.run_id AND s.symbol=r.symbol ORDER BY r.rank_position`;
+   // Tier leads the rank, so walking either index returns canonical order.
+   queryForPage=`SELECT ${columns} FROM (SELECT r.run_id,r.symbol,r.rank_position,${options.view==='compact'?'r.card':'NULL AS card'} FROM opportunity_rankings r INDEXED BY ${rating==='all'?'opportunity_rank_position_idx':'opportunity_rank_tier_idx'} WHERE r.run_id=?${ratingSql} ORDER BY ${rating==='all'?'':'r.rating_tier,'}r.rank_position LIMIT ? OFFSET ?) r JOIN fundamental_snapshots s ON s.run_id=r.run_id AND s.symbol=r.symbol ORDER BY r.rank_position`;
    queryParams=[latest.id,limit+1,offset];
   }
   databasePaged=true;
@@ -371,6 +415,7 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
   // strategy hash. Reusing it avoids parsing and scoring every company on
   // every page refresh; stale runs still take the conservative re-evaluation
   // path below.
+  if(typeof r.card==='string')return {card:r.card,rank_position:r.rank_position};
   if(currentEvaluation&&typeof r.evaluation==='string')return {payload:r.payload,evaluation:r.evaluation,rank_position:r.rank_position};
   const s=applyFinancingRisk(JSON.parse(r.payload));return {payload:JSON.stringify(s),evaluation:JSON.stringify({opportunity:evaluateSnapshotOpportunity(s)})}
  }):[];
@@ -407,17 +452,19 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
    };
    const s=applyFinancingRisk(refreshed),canonical=favoriteRatingBySymbol.get(String(r.symbol));return {payload:JSON.stringify(s),evaluation:JSON.stringify(canonical?.evaluation??{opportunity:evaluateSnapshotOpportunity(s)}),rank_position:canonical?.rank??null}
   });
+  const standing=(row:any)=>({symbol:String(JSON.parse(row.payload).symbol),evaluation:JSON.parse(row.evaluation).opportunity});
+  rows=rows.map((row:any)=>({row,key:standing(row)})).sort((a:any,b:any)=>compareRatings(a.key,b.key)).map((item:any)=>item.row);
   rows=rows.slice(offset,offset+limit+1);
  }
  if(strategy!=='favorites'&&!databasePaged)rows=rows.slice(offset,offset+limit+1);
  const pageRows=rows.slice(0,limit);
- for(let index=0;index<pageRows.length;index++)pageRows[index]=await restoreArchivedRow(pageRows[index]);
+ for(let index=0;index<pageRows.length;index++)if(!pageRows[index].card)pageRows[index]=await restoreArchivedRow(pageRows[index]);
  // A profile may have been refreshed after the durable scan row was written.
  // Use its canonical completed-session pair for the card response so an old
  // scan's live quote percentage cannot disagree with the profile the user just
  // opened. This is a read-time bridge; the next full scan persists the same
  // values in the durable row.
- const deepSymbols=[...new Set(pageRows.flatMap((row:any)=>{try{return [String(JSON.parse(row.payload).symbol)]}catch{return []}}))];
+ const deepSymbols=strategy!=='favorites'?[]:[...new Set(pageRows.flatMap((row:any)=>{try{return [String(JSON.parse(row.payload).symbol)]}catch{return []}}))];
  const deepSessionBySymbol=new Map<string,any>();
  if(strategy==='favorites'&&deepSymbols.length){
   // Probe indexed primary keys newest-first. Scanning the multi-GB raw_cache
@@ -438,10 +485,12 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
   }
  }
  const compact=(payload:string)=>{const parsed=JSON.parse(payload);const deep=strategy==='favorites'?deepSessionBySymbol.get(parsed.symbol)?.snapshot:null;if(deep&&Number.isFinite(deep.dailyChange)&&deep.provenance?.dailyChange){parsed.dailyChange=deep.dailyChange;if(Number.isFinite(deep.price))parsed.price=deep.price;parsed.provenance={...parsed.provenance,price:deep.provenance.price??parsed.provenance?.price,dailyChange:deep.provenance.dailyChange};}delete parsed.history;return options.view==='compact'?compactRadarSnapshot(parsed):parsed};
- const fullEvaluatedRows=pageRows.map((row:any)=>{const result=JSON.parse(row.evaluation);if(result.opportunity?.hash===opportunitySpecHash())return result;const snapshot=applyFinancingRisk(JSON.parse(row.payload));return {...result,opportunity:evaluateSnapshotOpportunity(snapshot)}});
+ // A card was cut from this exact release; everything else is compacted here.
+ const cards=pageRows.map((row:any)=>row.card?JSON.parse(row.card):null);
+ const fullEvaluatedRows=pageRows.map((row:any,index:number)=>{if(cards[index])return {opportunity:cards[index].opportunity};const result=JSON.parse(row.evaluation);if(result.opportunity?.hash===opportunitySpecHash())return result;const snapshot=applyFinancingRisk(JSON.parse(row.payload));return {...result,opportunity:evaluateSnapshotOpportunity(snapshot)}});
  const evaluatedRows=options.view==='compact'?fullEvaluatedRows.map((row:any)=>({...row,opportunity:compactRadarEvaluation(row.opportunity)})):fullEvaluatedRows;
  const stale=!!latest&&!currentData;
- const value={release,run:active?{...active,universe:undefined,retry_queue:undefined,retryPending:JSON.parse(active.retry_queue||'[]').length,stale}:null,dataRunId:latest?.id,dataRun:latest?{...latest,universe:undefined,retry_queue:undefined,stale}:null,snapshots:pageRows.map((r:any)=>compact(r.payload)),storedEvaluations:evaluatedRows,rankPositions:pageRows.map((row:any)=>row.rank_position??null),favorites:fav.map((r:any)=>r.symbol),portfolioCount,coverage,aggregatesReady,summary:{total:exactRowCount,sortedCount:exactRowCount,missingFactorScores:summaryRow?Number(summaryRow.missingFactorScores||0):latest?null:0,missingFinalGrades:summaryRow?Number(summaryRow.missingFinalGrades||0):latest?null:0,opportunityRanked:summaryRow?Number(summaryRow.opportunityRanked||0):latest?null:0,opportunityNeedsResearch:summaryRow?Number(summaryRow.opportunityNeedsResearch||0):latest?null:0,opportunityExcluded:summaryRow?Number(summaryRow.opportunityExcluded||0):latest?null:0,opportunityWithEvidence:summaryRow?Number(summaryRow.opportunityWithEvidence||0):latest?null:0,opportunityFactorIncomplete:summaryRow?.opportunityFactorIncomplete??null,opportunityEligibilityBlockers:summaryRow?.opportunityEligibilityBlockers??null,stale},page:{strategy,limit,offset,hasMore:rows.length>limit}};
+ const value={release,run:active?{...active,stale}:null,dataRunId:latest?.id,dataRun:latest?{...latest,stale}:null,snapshots:pageRows.map((r:any,index:number)=>cards[index]?.snapshot??compact(r.payload)),storedEvaluations:evaluatedRows,rankPositions:pageRows.map((row:any)=>row.rank_position??null),favorites:fav.map((r:any)=>r.symbol),portfolioCount,coverage,aggregatesReady,summary:{total:exactRowCount,ratings,sortedCount:exactRowCount,missingFactorScores:summaryRow?Number(summaryRow.missingFactorScores||0):latest?null:0,missingFinalGrades:summaryRow?Number(summaryRow.missingFinalGrades||0):latest?null:0,opportunityRanked:summaryRow?Number(summaryRow.opportunityRanked||0):latest?null:0,opportunityNeedsResearch:summaryRow?Number(summaryRow.opportunityNeedsResearch||0):latest?null:0,opportunityExcluded:summaryRow?Number(summaryRow.opportunityExcluded||0):latest?null:0,opportunityWithEvidence:summaryRow?Number(summaryRow.opportunityWithEvidence||0):latest?null:0,opportunityFactorIncomplete:summaryRow?.opportunityFactorIncomplete??null,opportunityEligibilityBlockers:summaryRow?.opportunityEligibilityBlockers??null,stale},page:{strategy,limit,offset,hasMore:rows.length>limit}};
  if(aggregatesReady)rememberState(cacheKey,value);return value;}
 export async function readAudit(){await ensureSchema();const d=db();const latest=await d.prepare("SELECT * FROM strategy_runs WHERE status IN ('complete','partial') ORDER BY created_at DESC LIMIT 1").first() as any;const logs=latest?(await d.prepare('SELECT stage,created_at,message FROM diag WHERE run_id=? ORDER BY created_at DESC LIMIT 500').bind(latest.id).all()).results:[];const state=await readState({strategy:'opportunity',opportunityState:'all',limit:1});return {strategyHash:currentHash(),opportunitySpecHash:opportunitySpecHash(),run:state.run,dataRun:state.dataRun,summary:state.summary,favorites:state.favorites,logs};}
 export function insertSnapshot(runId:string,s:Snapshot){invalidateStateCache();const reviewed=applyFinancingRisk(alignSnapshotFinancials(s));return db().prepare('INSERT OR REPLACE INTO fundamental_snapshots(id,run_id,symbol,as_of,payload,evaluation) VALUES (?,?,?,?,?,?)').bind(`${runId}:${s.symbol}`,runId,s.symbol,reviewed.asOf,JSON.stringify(reviewed),JSON.stringify({opportunity:evaluateSnapshotOpportunity(reviewed)}));}
@@ -551,7 +600,7 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
    const result=await d.batch([
     gate,
     d.prepare('DELETE FROM opportunity_rankings WHERE run_id=? AND EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=? AND j.generation=? AND j.owner=? AND j.batch_token=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?)').bind(runId,runId,generation,owner,batchToken,runId,expected),
-    d.prepare("INSERT INTO opportunity_rankings(run_id,symbol,score,evaluation_hash,rank_position,rubric_hash) SELECT run_id,symbol,json_extract(evaluation,'$.opportunity.score'),json_extract(evaluation,'$.opportunity.evaluationHash'),ROW_NUMBER() OVER (ORDER BY json_extract(evaluation,'$.opportunity.score') DESC,symbol COLLATE BINARY ASC),? FROM fundamental_snapshots WHERE run_id=? AND EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=? AND j.generation=? AND j.owner=? AND j.batch_token=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?)").bind(rubric,runId,runId,generation,owner,batchToken,runId,expected),
+    d.prepare(`INSERT INTO opportunity_rankings(run_id,symbol,score,evaluation_hash,rank_position,rubric_hash,rating_tier,data_coverage) SELECT run_id,symbol,json_extract(evaluation,'$.opportunity.score'),json_extract(evaluation,'$.opportunity.evaluationHash'),ROW_NUMBER() OVER (ORDER BY ${ratingOrderSql('evaluation')}),?,${ratingTierSql('evaluation')},json_extract(evaluation,'$.opportunity.dataCoveragePct') FROM fundamental_snapshots WHERE run_id=? AND EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=? AND j.generation=? AND j.owner=? AND j.batch_token=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?)`).bind(rubric,runId,runId,generation,owner,batchToken,runId,expected),
     d.prepare("INSERT OR REPLACE INTO opportunity_rank_versions(run_id,revision,rubric_hash) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=? AND j.generation=? AND j.owner=? AND j.batch_token=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?)").bind(runId,expected,rubric,runId,generation,owner,batchToken,runId,expected),
     d.prepare("UPDATE opportunity_evaluation_jobs SET phase='complete',cursor='',owner='',lease_until=0,batch_token='' WHERE run_id=? AND generation=? AND owner=? AND batch_token=? AND expected_revision=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?").bind(runId,generation,owner,batchToken,expected,runId,expected),
    ]);

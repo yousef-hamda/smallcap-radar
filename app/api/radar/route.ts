@@ -28,7 +28,9 @@ export async function GET(req:Request){
   // send core/bounce are routed to the unified result set during migration;
   // favorites remains a separate saved-items view.
   const activeStrategy=strategy==='favorites'?'favorites':'opportunity';
-  const state=await readState({strategy:activeStrategy,opportunityState,researchFit:activeStrategy==='opportunity'&&url.searchParams.get('fit')==='research',owner:identity.owner,query:url.searchParams.get('q')||'',limit:Number.isFinite(limit)?limit:40,offset:Number.isFinite(offset)?offset:0,...requestedRankRelease(url.searchParams),...(url.searchParams.get('view')==='compact'?{view:'compact' as const}:{})});
+  // Absent means every listing, so saved links and older clients keep their meaning.
+  const requestedRating=url.searchParams.get('rating'),rating=requestedRating==='scored'||requestedRating==='insufficient'||requestedRating==='not-rated'?requestedRating:'all';
+  const state=await readState({strategy:activeStrategy,opportunityState,rating,researchFit:activeStrategy==='opportunity'&&url.searchParams.get('fit')==='research',owner:identity.owner,query:url.searchParams.get('q')||'',limit:Number.isFinite(limit)?limit:40,offset:Number.isFinite(offset)?offset:0,...requestedRankRelease(url.searchParams),...(url.searchParams.get('view')==='compact'?{view:'compact' as const}:{})});
   const active=!!state.run&&['running','partial'].includes(String(state.run.status))&&Number(state.run.stage)<13;
   const response=json({...state,pausedForCapacity:active?await scanCapacityPaused():false});
   if(identity.cookie)response.headers.set('Set-Cookie',identity.cookie);

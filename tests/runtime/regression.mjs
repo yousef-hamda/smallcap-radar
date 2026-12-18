@@ -531,7 +531,7 @@ test('historical scan report counts the same saved rubric states it displays',as
  await finishEvaluation('report-retired');
  const response=await reportGET(new Request('https://radar.test/api/scan-report?runId=report-retired&strategy=opportunity'));
  assert.equal(response.status,200);const report=await response.json();
- assert.deepEqual(report.counts,{total:2,passed:2,failed:0,unknown:0,withEvidence:0,stale:true});
+ assert.deepEqual(report.counts,{total:2,passed:2,failed:0,unknown:0,withEvidence:0,stale:true,ratings:{rated:2,partial:0,insufficient:0,'not-rated':0}});
  assert.deepEqual(report.rows.map(row=>row.evaluation.state),['ranked','ranked']);
  assert.equal(report.blockers.find(blocker=>blocker.id==='sec-concept-conflict')?.count,1);
  await db().prepare("DELETE FROM fundamental_snapshots WHERE run_id='report-retired'").run();
@@ -977,7 +977,8 @@ test('research-fit pages retain canonical scores and ranks while requiring curre
  assert.equal(secondResponse.status,200);const second=await secondResponse.json();
  const third=await (await GET(new Request(`https://radar.test/api/radar?fit=research&limit=1&offset=2&${pin}`))).json();
  const rows=[...first.snapshots,...second.snapshots,...third.snapshots];
- assert.deepEqual(rows.map(row=>row.symbol),[...eligible].map(symbol=>({symbol,...fullBySymbol.get(symbol),financing:full.storedEvaluations[full.snapshots.findIndex(snapshot=>snapshot.symbol===symbol)].opportunity.checks.some(check=>check.id==='thesis-financing'&&check.status==='PASS')})).sort((left,right)=>Number(right.financing)-Number(left.financing)||left.rank-right.rank).map(row=>row.symbol));
+ // Deliberate change: this view keeps the original order; financing review no longer jumps the queue.
+ assert.deepEqual(rows.map(row=>row.symbol),[...eligible].map(symbol=>({symbol,...fullBySymbol.get(symbol)})).sort((left,right)=>left.rank-right.rank).map(row=>row.symbol));
  assert.equal(third.page.hasMore,false);
  for(const page of [first,second,third]){
   assert.equal(page.summary.total,8);
@@ -1129,7 +1130,7 @@ test('compact cards preserve canonical score identity while removing raw researc
  const complete=await readState({limit:10}),compact=await readState({limit:10,view:'compact'});
  assert.deepEqual(compact.release,complete.release);assert.deepEqual(compact.rankPositions,complete.rankPositions);
  for(let index=0;index<complete.snapshots.length;index++){
-  assert.equal(compact.snapshots[index].opportunityResearch,undefined);assert(compact.snapshots[index].operatingSignals);
+  assert.equal(compact.snapshots[index].opportunityResearch,undefined);assert.equal(compact.snapshots[index].operatingSignals,undefined,'cards send only what they show');
   const left=compact.storedEvaluations[index].opportunity,right=complete.storedEvaluations[index].opportunity;
   assert.equal(left.score,right.score);assert.equal(left.evaluationHash,right.evaluationHash);assert.equal(left.snapshotHash,right.snapshotHash);
   assert.deepEqual(left.factors.map(f=>[f.id,f.score,f.points]),right.factors.map(f=>[f.id,f.score,f.points]));
