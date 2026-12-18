@@ -1,6 +1,6 @@
 /** Replay saved rows with the current rating rubric and explain the result.
  *
- *   node scripts/explain-rating.mjs rows.json [--symbols=JPM,AAPL] [--as-of=2026-10-30T22:00:00Z] [--facts=dir]
+ *   node scripts/explain-rating.mjs rows.json [--symbols=JPM,AAPL] [--as-of=2026-10-30T22:00:00Z] [--facts=dir] [--list]
  *
  * rows.json: an array of {snapshot} rows or snapshots, or {snapshots:[…]}.
  * --symbols  prints the per-factor breakdown of these listings.
@@ -58,6 +58,11 @@ console.log(`${results.length} rows · ${OPPORTUNITY_SPEC.version}`);
 describe('By status',groupBy(item=>item.evaluation.ratingStatus));
 describe('By business',groupBy(item=>item.evaluation.businessKind));
 describe('By model',groupBy(item=>item.evaluation.ratingModel??'none'));
+if(process.argv.includes('--list')){
+ console.log('\nEvery row (score, status, coverage, model, symbol)');
+ for(const {snapshot,evaluation} of [...results].sort((a,b)=>(displayScore(b.evaluation)??-1)-(displayScore(a.evaluation)??-1)||a.snapshot.symbol.localeCompare(b.snapshot.symbol)))
+  console.log(`  ${String(displayScore(evaluation)??'—').padStart(6)}  ${evaluation.ratingStatus.padEnd(12)} ${String(evaluation.dataCoveragePct).padStart(6)}%  ${(evaluation.ratingModel??evaluation.businessKind).padEnd(12)} ${snapshot.symbol} ${snapshot.securityType??''}`);
+}
 for(const {snapshot,evaluation} of results.filter(item=>symbols.has(item.snapshot.symbol))){
  console.log(`\n${snapshot.symbol} · ${snapshot.name}\n  ${evaluation.ratingStatus} · score ${displayScore(evaluation)??'—'} · coverage ${evaluation.dataCoveragePct}% · ${evaluation.businessKind}/${evaluation.ratingModel??'none'} · as of ${evaluation.asOf}`);
  for(const factor of evaluation.factors){

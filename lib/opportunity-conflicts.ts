@@ -9,6 +9,7 @@ const DEBT = ['debt','debtTotal','debtCurrent','debtNoncurrent'] as const, CASH_
 export const METRIC_DEPENDENCIES: Record<MetricId, readonly string[]> = {
   'intrinsic-value-sensitivity': ['price','marketCap','revenue','netIncome',...CASH_FLOW,'shares','priorShares','shareCountRatio'],
   'sales-multiple': ['price','marketCap','revenue','cash',...DEBT],
+  'price-sales': ['price','marketCap','revenue'],
   'fcf-yield': ['price','marketCap',...CASH_FLOW],
   'earnings-yield': ['price','marketCap','netIncome'],
   'ffo-yield': ['price','marketCap','netIncome','ocf'],

@@ -240,6 +240,11 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
    if(!dollars)return missing(cashDebt?'incompatible-currency':position as MetricReasonCode,'debt');
    return perPrice(revenue,'revenue',(sales,cap)=>sales/Math.max(.25*cap,cap+dollars.debt-dollars.cash),dollars.bounded?{bounded:true}:{});
   },
+  'price-sales':()=>{
+   if(preRevenue)return finite(capitalization)?noSales():missing(capitalization as MetricReasonCode,'marketCap');
+   if(revenue&&revenue.value<=0)return ruled(0,'لا إيرادات موجبة',revenue.sources);
+   return perPrice(revenue,'revenue',(sales,cap)=>sales/cap);
+  },
   'fcf-yield':()=>perPrice(freeCashFlow,'fcf',(value,cap)=>value/cap),
   'earnings-yield':()=>perPrice(netIncome,'netIncome',(value,cap)=>value/cap),
   'ffo-yield':()=>perPrice(ffo,null,(value,cap)=>value/cap),

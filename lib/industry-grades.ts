@@ -15,7 +15,7 @@ export type IndustryContext={version:typeof INDUSTRY_GRADES_VERSION;family:PeerF
 
 // Metrics that depend on the quoted price can legitimately differ between two
 // listed classes of one issuer; company-level ratios cannot.
-const PRICE_METRICS=new Set<MetricId>(['sales-multiple','fcf-yield','earnings-yield','ffo-yield','book-yield']);
+const PRICE_METRICS=new Set<MetricId>(['sales-multiple','price-sales','fcf-yield','earnings-yield','ffo-yield','book-yield']);
 const levels:readonly SicLevel[]=[4,3,2];
 /** Six significant digits: below reporting precision, and stable in JSON. */
 export const roundMetric=(value:number)=>Number(value.toPrecision(6));

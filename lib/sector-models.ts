@@ -86,7 +86,7 @@ export const CURVES={
  worstYearReturn:[[-.05,0],[0,3],[.05,6],[.1,10]],
 } as const satisfies Record<string,Curve>;
 
-export type MetricId='sales-multiple'|'fcf-yield'|'earnings-yield'|'ffo-yield'|'book-yield'|'cash-debt'|'fcf-margin'|'runway'|'months-of-cash'|'profit-margin'|'cash-conversion'|'gross-margin'|'margin-trend'|'growth'|'burn-trend'|'operating-loss'|'roe'|'roa'|'equity-assets'|'liabilities-assets'|'loans-deposits'|'provision-rate'|'expense-ratio'|'interest-coverage'|'ffo-margin'|'ffo-payout'|'worst-year'|'piotroski'|'dilution'|'financing-review'|'earnings-outcome'|'intrinsic-value-sensitivity'|'moving-average'|'range'|'trailing-return';
+export type MetricId='sales-multiple'|'price-sales'|'fcf-yield'|'earnings-yield'|'ffo-yield'|'book-yield'|'cash-debt'|'fcf-margin'|'runway'|'months-of-cash'|'profit-margin'|'cash-conversion'|'gross-margin'|'margin-trend'|'growth'|'burn-trend'|'operating-loss'|'roe'|'roa'|'equity-assets'|'liabilities-assets'|'loans-deposits'|'provision-rate'|'expense-ratio'|'interest-coverage'|'ffo-margin'|'ffo-payout'|'worst-year'|'piotroski'|'dilution'|'financing-review'|'earnings-outcome'|'intrinsic-value-sensitivity'|'moving-average'|'range'|'trailing-return';
 export type ComponentSpec={
  id:string;factor:Exclude<OpportunityFactorId,'catalysts'>;weight:number;label:string;metric:MetricId;
  /** Fixed standard. Absent when the metric already supplies a 0–10 grade. */
@@ -122,7 +122,10 @@ export const RATING_MODELS:Record<RatingModelId,readonly ComponentSpec[]>={
   ...management,...technical,
  ]),
  'loss-making':table([
-  ['valuation','sales-multiple',70,'المبيعات إلى قيمة المنشأة',CURVES.salesYield,'peer'],['valuation','book-yield',30,'القيمة الدفترية إلى السعر',CURVES.bookYield,'peer'],
+  // Price/sales on the market value, not enterprise value: a loss-making
+  // company's cash is already counted in strength and downside, and it is being
+  // spent, so it must not also make the shares look cheap.
+  ['valuation','price-sales',70,'المبيعات إلى القيمة السوقية',CURVES.salesYield,'peer'],['valuation','book-yield',30,'القيمة الدفترية إلى السعر',CURVES.bookYield,'peer'],
   ['financialStrength','months-of-cash',60,'أشهر تغطية النقد',CURVES.monthsOfCash],['financialStrength','cash-debt',40,'النقد مقابل الدين',CURVES.cashShare,'peer'],
   ['earningsQuality','burn-trend',40,'اتجاه حرق النقد',CURVES.relativeChange],['earningsQuality','operating-loss',30,'حجم الخسارة التشغيلية إلى الإيرادات',CURVES.operatingLoss,'peer'],['earningsQuality','piotroski',30,'فحوص بيوتروسكي التسعة'],
   ['competitivePosition','growth',50,'نمو الإيرادات',CURVES.growth,'peer'],['competitivePosition','gross-margin',50,'الهامش الإجمالي',CURVES.grossMargin,'peer'],

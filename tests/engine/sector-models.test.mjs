@@ -1,0 +1,223 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {evaluateOpportunity,isCurrentOpportunityEvaluation} from '../../.test-build/opportunity-engine.mjs';
+import {CURVES,RATING_MODELS,gradeOnCurve,businessKindForSic} from '../../.test-build/sector-models.mjs';
+import {buildIndustryContext,buildIndustryDistributions,industryGrade,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS} from '../../.test-build/industry-grades.mjs';
+import {industryObservation,readCompanyMetrics} from '../../.test-build/opportunity-metrics.mjs';
+import {opportunityDataCoverage,opportunityEffectiveWeights,opportunityPointsTotal,ratingArithmeticValid} from '../../.test-build/opportunity-spec.mjs';
+import {RATING_TIER,ratingStatusForCoverage} from '../../.test-build/rating-status.mjs';
+import {buildSecModelFacts,proveEquityCapitalization,secAnnualShareChange} from '../../.test-build/sec-opportunity.mjs';
+import {hasReviewedEquityCapitalization} from '../../.test-build/opportunity-thesis.mjs';
+import {hasVerifiedShareRatio,reviewShareSplits} from '../../.test-build/research.mjs';
+
+const asOf='2026-10-03T12:00:00Z';
+const quote={source:'Fixture completed close',url:'https://example.test/quote',periodEnd:'2026-10-02',availableAt:'2026-10-02T21:00:00Z',retrievedAt:asOf,currency:'USD',rightsStatus:'licensed',confidence:'high'};
+const chart={...quote,source:'Yahoo Finance chart API · split-adjusted daily history and split events',url:'https://query1.finance.yahoo.com/v8/finance/chart/SYN?events=div%2Csplits'};
+const sec=(extra={})=>({source:'SEC fixture',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json',periodStart:'2025-07-01',periodEnd:'2026-06-30',availableAt:'2026-08-01T00:00:00Z',retrievedAt:asOf,currency:'USD',rightsStatus:'redistribution-permitted',confidence:'high',...extra});
+const SIC={operating:3571,bank:6022,insurer:6331,reit:6798,utility:4911,financial:6199,shell:6770};
+
+/** One synthetic issuer: aligned SEC facts, a fresh quote, chart signals and a
+ * split-reviewed one-year share change. */
+function company({sic=3571,current,prior={},cap,dilution=0,price=10,trend=1,deathSpiral='clean',annualNetIncome,securityType='common'}){
+ const facts={version:'sec-model-facts-v1',cik:1,unit:'USD',basis:'annual',start:'2025-07-01',end:'2026-06-30',priorEnd:'2025-06-30',availableAt:'2026-08-01T23:59:59Z',retrievedAt:asOf,current,prior,tags:{},
+  annualNetIncome:annualNetIncome??[{end:'2024-06-30',value:prior.netIncome??current.netIncome},{end:'2025-06-30',value:prior.netIncome??current.netIncome}],
+  result:{basis:'quarter',end:'2026-06-30',priorEnd:'2025-06-30',netIncome:current.netIncome/4,priorNetIncome:(prior.netIncome??current.netIncome)/4,tag:'NetIncomeLoss',availableAt:'2026-08-01T23:59:59Z'},conflicts:[]};
+ const raw=sec({source:'SEC reported share ratio; corporate actions unverified',periodStart:'2025-06-30'});
+ const snapshot={symbol:'SYN',name:'Synthetic',asOf,cik:1,securityType,exchange:'Nasdaq',listingStatus:'current',price,marketCap:cap,ma30w:price/trend,low52w:price*.7,high52w:price*1.2,return12m:trend-1,
+  shareCountRatio:1+dilution,dilution,splitAdjusted:false,deathSpiral,
+  provenance:{industryModel:sec({source:'SEC EDGAR submissions · issuer SIC classification',periodStart:undefined,periodEnd:'2026-10-03',availableAt:asOf,tag:`SIC ${sic}: fixture`}),
+   price:quote,marketCap:quote,ma30w:chart,low52w:chart,high52w:chart,return12m:chart,shareCountRatio:raw,dilution:raw,deathSpiral:sec({periodStart:undefined,tag:'financing-risk-v2; '+deathSpiral})},
+  opportunityResearch:{earnings:{providerStatus:'retrieved',coverage:{annualPeriodsFound:0,quarterlyPeriodsFound:0,selectedUnit:'USD'},annual:[],quarterly:[],missing:[],conflicts:[],limitations:[],readyForScoring:false},modelFacts:facts}};
+ return reviewShareSplits(snapshot,[],'2025-06-01','2026-10-02',chart);
+}
+const operating={
+ strong:()=>company({sic:SIC.operating,cap:3000,current:{revenue:1000,grossProfit:600,operatingIncome:250,netIncome:200,operatingCashFlow:260,capex:40,cash:500,debt:100,assets:2000,equity:1200,longTermDebt:100,currentAssets:800,currentLiabilities:300,liabilities:800},prior:{revenue:850,grossProfit:480,operatingIncome:190,netIncome:150,operatingCashFlow:200,assets:1900,longTermDebt:150,currentAssets:700,currentLiabilities:300},trend:1.1}),
+ weak:()=>company({sic:SIC.operating,cap:5000,dilution:.15,deathSpiral:'elevated',current:{revenue:900,grossProfit:120,operatingIncome:10,netIncome:5,operatingCashFlow:20,capex:60,cash:20,debt:600,assets:1500,equity:300,longTermDebt:600,currentAssets:200,currentLiabilities:400,liabilities:1200},prior:{revenue:1000,grossProfit:180,operatingIncome:60,netIncome:40,operatingCashFlow:70,assets:1400,longTermDebt:500,currentAssets:300,currentLiabilities:350},trend:.7}),
+};
+const MODELS={
+ operating,
+ 'loss-making':{
+  strong:()=>company({sic:SIC.operating,cap:800,current:{revenue:300,grossProfit:210,operatingIncome:-60,netIncome:-50,operatingCashFlow:-40,capex:10,cash:600,debt:0,assets:900,equity:800,longTermDebt:0,currentAssets:700,currentLiabilities:80,liabilities:100},prior:{revenue:200,grossProfit:130,operatingIncome:-90,netIncome:-80,operatingCashFlow:-70,assets:950,longTermDebt:0,currentAssets:650,currentLiabilities:90},trend:1.1}),
+  weak:()=>company({sic:SIC.operating,cap:400,dilution:.6,deathSpiral:'severe',current:{netIncome:-90,operatingIncome:-95,operatingCashFlow:-80,cash:20,debt:50,assets:60,equity:5,currentAssets:25,currentLiabilities:50,liabilities:55},prior:{netIncome:-60,operatingCashFlow:-50,assets:100,currentAssets:80,currentLiabilities:30},trend:.5}),
+ },
+ bank:{
+  strong:()=>company({sic:SIC.bank,cap:1300,current:{revenue:600,netIncome:140,assets:10000,equity:1150,loans:6000,deposits:8200,provision:15},prior:{revenue:550,netIncome:120},trend:1.05}),
+  weak:()=>company({sic:SIC.bank,cap:900,dilution:.2,current:{revenue:500,netIncome:15,assets:10000,equity:480,loans:9300,deposits:7800,provision:190},prior:{revenue:560,netIncome:80},annualNetIncome:[{end:'2024-06-30',value:-40},{end:'2025-06-30',value:80}],trend:.8}),
+ },
+ insurer:{
+  strong:()=>company({sic:SIC.insurer,cap:3600,current:{revenue:2000,netIncome:200,assets:5000,equity:1500,totalExpenses:1760},prior:{revenue:1850,netIncome:170},trend:1.05}),
+  weak:()=>company({sic:SIC.insurer,cap:2000,dilution:.1,current:{revenue:2000,netIncome:10,assets:6000,equity:420,totalExpenses:2080},prior:{revenue:2100,netIncome:60},annualNetIncome:[{end:'2024-06-30',value:-50},{end:'2025-06-30',value:60}],trend:.8}),
+ },
+ reit:{
+  strong:()=>company({sic:SIC.reit,cap:3000,current:{revenue:500,netIncome:100,depreciation:150,saleGains:10,operatingCashFlow:260,operatingIncome:260,interestExpense:50,dividends:170,assets:5000,equity:3000,liabilities:2000},prior:{revenue:460,netIncome:90},trend:1.05}),
+  weak:()=>company({sic:SIC.reit,cap:2000,dilution:.12,current:{revenue:400,netIncome:-20,depreciation:90,operatingCashFlow:60,operatingIncome:90,interestExpense:80,dividends:120,assets:5000,equity:600,liabilities:4400},prior:{revenue:430,netIncome:10},trend:.75}),
+ },
+ utility:{
+  strong:()=>company({sic:SIC.utility,cap:2500,current:{revenue:1000,netIncome:150,pretaxIncome:190,interestExpense:60,assets:5000,equity:1750,liabilities:3250},prior:{revenue:950,netIncome:140},trend:1.05}),
+  weak:()=>company({sic:SIC.utility,cap:2500,dilution:.1,current:{revenue:1000,netIncome:15,pretaxIncome:20,interestExpense:90,assets:5000,equity:500,liabilities:4500},prior:{revenue:1050,netIncome:60},trend:.8}),
+ },
+ financial:{
+  strong:()=>company({sic:SIC.financial,cap:1800,current:{revenue:500,netIncome:150,assets:2000,equity:900},prior:{revenue:440,netIncome:120},trend:1.05}),
+  weak:()=>company({sic:SIC.financial,cap:1500,dilution:.15,current:{revenue:500,netIncome:5,assets:4000,equity:220},prior:{revenue:560,netIncome:60},annualNetIncome:[{end:'2024-06-30',value:-30},{end:'2025-06-30',value:60}],trend:.8}),
+ },
+};
+
+test('every sector model rates a strong synthetic company well above a weak one under its own model',()=>{
+ for(const [model,{strong,weak}] of Object.entries(MODELS)){
+  const good=evaluateOpportunity(strong()),bad=evaluateOpportunity(weak());
+  assert.equal(good.ratingModel,model,`${model}: strong model`);assert.equal(bad.ratingModel,model,`${model}: weak model`);
+  assert.notEqual(good.ratingStatus,'insufficient',`${model} strong coverage ${good.dataCoveragePct}`);assert.notEqual(bad.ratingStatus,'insufficient',`${model} weak coverage ${bad.dataCoveragePct}`);
+  assert.ok(good.score>=60,`${model} strong ${good.score}`);assert.ok(bad.score<=35,`${model} weak ${bad.score}`);
+  for(const result of [good,bad]){assert.equal(isCurrentOpportunityEvaluation(result),true);assert.doesNotMatch(result.ratingNote,/احتمال (?!ربح)/);assert.match(result.ratingNote,/ليست احتمال ربح/);}
+ }
+});
+
+test('sector classification follows the SEC SIC and keeps waste services in the operating model',()=>{
+ assert.deepEqual([6022,6035,6331,6798,4911,4953,6199,6770,3571,9721,null].map(businessKindForSic),['bank','bank','insurer','reit','utility','operating','financial','shell','operating','unclassified','unclassified']);
+});
+
+test('every grading curve is monotonic and continuous, so a tiny change cannot flip a grade',()=>{
+ for(const [name,curve] of Object.entries(CURVES)){
+  const low=curve[0][0],high=curve.at(-1)[0],span=high-low,direction=Math.sign(curve.at(-1)[1]-curve[0][1]);
+  let previous=gradeOnCurve(curve,low-span);
+  for(let step=0;step<=4000;step++){
+   const x=low-span/2+step*span*2/4000,grade=gradeOnCurve(curve,x);
+   assert.ok(grade>=0&&grade<=10,name);assert.ok(direction*(grade-previous)>=-1e-12,`${name} not monotonic at ${x}`);
+   assert.ok(Math.abs(grade-previous)<=10*(span*2/4000)/Math.min(...curve.slice(1).map(([x1],index)=>x1-curve[index][0]))+1e-9,`${name} jumps at ${x}`);
+   previous=grade;
+  }
+ }
+ for(const table of Object.values(RATING_MODELS))for(const factor of new Set(table.map(item=>item.factor)))assert.equal(table.filter(item=>item.factor===factor&&!item.optional).reduce((sum,item)=>sum+item.weight,0)>0,true);
+});
+
+test('removing any single input never raises the status and cannot turn a weak company into a good one',()=>{
+ for(const [model,{strong,weak}] of Object.entries(MODELS))for(const build of [strong,weak]){
+  const base=evaluateOpportunity(build());
+  const ids=new Set([...Object.keys(build().opportunityResearch.modelFacts.current).map(id=>`current.${id}`),...Object.keys(build().opportunityResearch.modelFacts.prior).map(id=>`prior.${id}`),'price','marketCap','dilution','deathSpiral','ma30w','return12m','result','annualNetIncome']);
+  for(const id of ids){
+   const row=build(),facts=row.opportunityResearch.modelFacts;
+   if(id.startsWith('current.'))delete facts.current[id.slice(8)];else if(id.startsWith('prior.'))delete facts.prior[id.slice(6)];
+   else if(id==='result')delete facts.result;else if(id==='annualNetIncome')facts.annualNetIncome=[];else{delete row[id];delete row.provenance[id];}
+   const result=evaluateOpportunity(row);
+   assert.ok(RATING_TIER[result.ratingStatus]>=RATING_TIER[base.ratingStatus],`${model}: removing ${id} raised ${base.ratingStatus} to ${result.ratingStatus}`);
+   if(build===weak)assert.ok(result.score<=45,`${model}: removing ${id} lifted the weak company to ${result.score}`);
+  }
+ }
+});
+
+test('negative evidence still bites when the rest is incomplete',()=>{
+ const burn=company({cap:500,current:{netIncome:-100,operatingCashFlow:-80,cash:40,assets:100,equity:60,liabilities:40}});
+ const metrics=readCompanyMetrics(burn);
+ assert.equal(metrics.model,'loss-making');
+ assert.equal(metrics.read('gross-margin').grade,0,'no reported sales with a loss and cash burn is graded, not skipped');
+ assert.equal(metrics.read('sales-multiple').grade,0);assert.equal(metrics.read('price-sales').grade,0);
+ const capexMissing=readCompanyMetrics(company({cap:500,current:{revenue:100,netIncome:-10,operatingCashFlow:-30,cash:100,assets:300,equity:200}}));
+ assert.ok(capexMissing.read('months-of-cash').value>0,'operating cash burn without capex still measures the runway');
+ const negativeOwnerEarnings=readCompanyMetrics(company({cap:500,current:{revenue:100,grossProfit:50,netIncome:5,operatingCashFlow:5,capex:30,cash:10,assets:300,equity:200}}));
+ assert.equal(negativeOwnerEarnings.model,'operating');assert.equal(negativeOwnerEarnings.read('intrinsic-value-sensitivity').grade,0);
+ const severe=evaluateOpportunity({...operating.strong(),deathSpiral:'severe'});
+ assert.equal(severe.factors.find(item=>item.id==='downsideRisk').calculation.inputs.find(item=>item.name==='financing-review:grade').value,0);
+});
+
+test('instruments, shells, unknown types and unconfirmed listings cannot receive a company score',()=>{
+ for(const securityType of ['warrant','right','unit','preferred','debt','fund']){const result=evaluateOpportunity({...operating.strong(),securityType});assert.equal(result.ratingStatus,'not-rated');assert.equal(result.score,0);assert.ok(result.factors.every(item=>item.points===0));}
+ const shell=evaluateOpportunity(company({sic:SIC.shell,cap:100,current:{netIncome:1,assets:100,equity:99}}));assert.equal(shell.ratingStatus,'not-rated');assert.equal(shell.score,0);
+ assert.equal(evaluateOpportunity({...operating.strong(),securityType:'unknown'}).ratingStatus,'insufficient');
+ const unconfirmed=evaluateOpportunity({...operating.strong(),listingStatus:'not-confirmed-current'});assert.equal(unconfirmed.ratingStatus,'insufficient');assert.equal(unconfirmed.score,0);
+ const adr=readCompanyMetrics({...operating.strong(),securityType:'adr'});
+ assert.equal(adr.read('fcf-yield').value,null,'an ADR without its conversion ratio has no price-based ratio');assert.ok(adr.read('profit-margin').value>0,'company-level ratios do not need the ratio');
+});
+
+test('coverage boundaries: below 60 has no score, 60 up to 80 is partial, 80 and above is rated, rounding never lifts',()=>{
+ assert.deepEqual([0,59.99,60,79.99,80,100].map(ratingStatusForCoverage),['insufficient','insufficient','partial','partial','rated','rated']);
+ const factors=(coverage)=>[{weight:25,counted:true,modelInputCoveragePct:coverage},{weight:20,counted:false,modelInputCoveragePct:0},...[15,12,10,10,5,3].map(weight=>({weight,counted:true,modelInputCoveragePct:coverage}))];
+ assert.equal(opportunityDataCoverage(factors(59.99)),59.99);assert.equal(opportunityDataCoverage(factors(60)),60);
+ assert.equal(opportunityDataCoverage([{weight:3,counted:true,modelInputCoveragePct:66.67},{weight:7,counted:true,modelInputCoveragePct:57.14}]),59.99,'59.998 rounds down');
+ const weights=opportunityEffectiveWeights(factors(50));assert.equal(Math.round(weights.reduce((a,b)=>a+b,0)*100),10000);assert.equal(weights[1],0);
+});
+
+test('industry percentiles: distinct issuers, mid-rank ties, outliers by rank and widening for small groups',()=>{
+ const observation=(cik,sic,value,symbol=`S${cik}`)=>({symbol,cik,family:'operating',sic,end:'2026-06-30',metrics:{'profit-margin':value,'cash-debt':.5}});
+ const rows=Array.from({length:12},(_,index)=>observation(index+1,3571,index<4?.1:index/100));
+ rows.push(observation(1,3571,.1,'S1B'),{...observation(2,3571,.1,'S2B'),metrics:{'profit-margin':.1,'cash-debt':.9}});
+ const unique=uniqueIndustryIssuers(rows);assert.equal(unique.length,12,'one vote per issuer');assert.equal(unique.find(item=>item.cik===2).metrics['cash-debt'],undefined,'a company ratio the listings disagree on is dropped');
+ const distributions=buildIndustryDistributions(rows),context=buildIndustryContext(observation(1,3571,.1),distributions);
+ assert.equal(context.metrics['profit-margin'].level,4);assert.equal(context.metrics['profit-margin'].count,12);assert.equal(context.metrics['profit-margin'].equal,5,'the four ties plus the issuer at 0.10');
+ const tie=industryGrade(context,'operating',3571,'profit-margin',.1,true);assert.ok(Math.abs(tie.grade-10*(6+2.5)/12)<1e-12);
+ assert.equal(industryGrade(context,'operating',3571,'profit-margin',.11,true),null,'a saved position for another value is ignored');
+ const outlier=buildIndustryContext(observation(1,3571,.1),buildIndustryDistributions([...rows,observation(99,3571,1e9)]));
+ assert.equal(outlier.metrics['profit-margin'].below,context.metrics['profit-margin'].below,'an extreme peer moves nobody by more than one rank');
+ const small=Array.from({length:MINIMUM_INDUSTRY_ISSUERS-1},(_,index)=>observation(index+1,3572,index/10));
+ const wider=[...small,...Array.from({length:5},(_,index)=>observation(50+index,3579,index/10))];
+ const widened=buildIndustryContext(observation(1,3572,0),buildIndustryDistributions(wider));assert.equal(widened.metrics['profit-margin'].level,3);assert.equal(widened.metrics['profit-margin'].count,14);
+ assert.deepEqual(buildIndustryContext(observation(1,3572,0),buildIndustryDistributions(small)).metrics,{},'too few peers leaves the absolute standard alone');
+});
+
+test('a saved evaluation reproduces from its snapshot and saved industry position, and its hash is stable',()=>{
+ const peers=Array.from({length:12},(_,index)=>{const row=operating.strong();row.cik=index+1;row.symbol=`P${index}`;row.opportunityResearch.modelFacts={...row.opportunityResearch.modelFacts,cik:index+1,current:{...row.opportunityResearch.modelFacts.current,netIncome:50+index*20}};return row;});
+ const observations=peers.map(industryObservation);assert.ok(observations.every(Boolean));
+ const distributions=buildIndustryDistributions(observations),target={...peers[3],industryContext:buildIndustryContext(observations[3],distributions)};
+ const first=evaluateOpportunity(target),again=evaluateOpportunity(structuredClone(target));
+ assert.deepEqual(first,again);assert.equal(first.evaluationHash,again.evaluationHash);
+ assert.ok(first.factors.find(item=>item.id==='earningsQuality').calculation.inputs.some(item=>item.name==='profit-margin:peer-count'&&item.value===12));
+ assert.equal(ratingArithmeticValid(first),true);assert.equal(first.score,opportunityPointsTotal(first.factors));
+ assert.equal(Math.round(first.factors.reduce((sum,item)=>sum+item.effectiveWeight,0)*100),10000);
+ for(const tamper of [r=>r.factors[0].points+=.01,r=>r.score+=.01,r=>r.dataCoveragePct=95,r=>r.ratingStatus='rated',r=>r.factors[1].counted=true,r=>r.factors[2].effectiveWeight+=1]){const copy=structuredClone(first);tamper(copy);if(JSON.stringify(copy)!==JSON.stringify(first))assert.equal(isCurrentOpportunityEvaluation(copy),false);}
+ const reordered=Object.fromEntries(Object.entries(structuredClone(target)).reverse());assert.equal(evaluateOpportunity(reordered).evaluationHash,first.evaluationHash,'field order does not change identity');
+});
+
+test('Piotroski: all nine checks are reported, need six with data, and are skipped for banks and insurers',()=>{
+ const all=readCompanyMetrics(operating.strong()).read('piotroski');assert.equal(all.checks.known,9);assert.equal(all.checks.passed,9);assert.equal(all.grade,10);
+ const none=readCompanyMetrics(company({cap:1000,dilution:.1,current:{revenue:900,grossProfit:300,netIncome:-5,operatingCashFlow:-10,assets:2000,longTermDebt:800,currentAssets:300,currentLiabilities:400},prior:{revenue:1000,grossProfit:400,netIncome:20,assets:1900,longTermDebt:600,currentAssets:400,currentLiabilities:300}})).read('piotroski');
+ assert.equal(none.checks.known,9);assert.equal(none.checks.passed,0);assert.equal(none.grade,0);
+ assert.deepEqual(Object.keys(all.checks.results),['positive-income','positive-cash-flow','rising-return','cash-above-income','lower-leverage','higher-liquidity','no-new-shares','higher-gross-margin','higher-turnover']);
+ const few=readCompanyMetrics(company({cap:1000,current:{netIncome:5,operatingCashFlow:6,assets:100},prior:{}})).read('piotroski');assert.equal(few.reason,'insufficient-checks');
+ for(const model of ['bank','insurer'])assert.ok(!RATING_MODELS[model].some(item=>item.metric==='piotroski'));
+});
+
+const filing=(accn,form,filed,end)=>({accn,form,filed,end,fy:2026,fp:'Q2'});
+const factsPayload=({cover=[1000],balance=1000,average,minority=0,coverAccession='0000000001-26-000002'}={})=>({cik:1,facts:{
+ dei:{EntityCommonStockSharesOutstanding:{units:{shares:cover.map(val=>({...filing(coverAccession,'10-Q','2026-08-01','2026-07-25'),val}))}}},
+ 'us-gaap':{
+  Assets:{units:{USD:[{...filing('0000000001-26-000002','10-Q','2026-08-01','2026-06-30'),val:2000},{...filing('0000000001-26-000001','10-K','2026-02-20','2025-12-31'),val:1900,fp:'FY'}]}},
+  StockholdersEquity:{units:{USD:[{...filing('0000000001-26-000002','10-Q','2026-08-01','2026-06-30'),val:1000}]}},
+  StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest:{units:{USD:[{...filing('0000000001-26-000002','10-Q','2026-08-01','2026-06-30'),val:1000+minority}]}},
+  ...(minority?{MinorityInterest:{units:{USD:[{...filing('0000000001-26-000002','10-Q','2026-08-01','2026-06-30'),val:minority}]}}}:{}),
+  NetIncomeLoss:{units:{USD:[{...filing('0000000001-26-000002','10-Q','2026-08-01','2026-06-30'),start:'2026-01-01',val:60},{...filing('0000000001-26-000002','10-Q','2026-08-01','2025-06-30'),start:'2025-01-01',val:50},{...filing('0000000001-26-000001','10-K','2026-02-20','2025-12-31'),start:'2025-01-01',val:100,fp:'FY'}]}},
+  ...(balance?{CommonStockSharesOutstanding:{units:{shares:[{...filing('0000000001-26-000002','10-Q','2026-08-01','2026-06-30'),val:balance}]}}}:{}),
+  ...(average?{WeightedAverageNumberOfSharesOutstandingBasic:{units:{shares:[{...filing('0000000001-26-000002','10-Q','2026-08-01','2026-06-30'),start:'2026-04-01',val:average}]}}}:{}),
+ }}});
+
+test('SEC facts bridge a trailing year from the annual report and matching year-to-date periods',()=>{
+ const facts=buildSecModelFacts(1,factsPayload(),asOf,asOf);
+ assert.equal(facts.basis,'ttm');assert.equal(facts.end,'2026-06-30');assert.equal(facts.current.netIncome,110);
+ assert.equal(buildSecModelFacts(1,factsPayload(),'2026-07-15T00:00:00Z','2026-07-15T00:00:00Z').end,'2025-12-31','a report filed after the cutoff is invisible');
+});
+
+test('cover-page share count proves capitalization only for one class, and multi-class traps are withheld',()=>{
+ const prove=payload=>proveEquityCapitalization(1,payload,buildSecModelFacts(1,payload,asOf,asOf),asOf,asOf);
+ const single=prove(factsPayload());assert.equal(single.totalCommonShares,1000);assert.equal(single.economicCommonClassCount,1);
+ assert.equal(prove(factsPayload({balance:1500})),null,'the statement count of all classes exceeds the cover count of one class');
+ assert.equal(prove(factsPayload({cover:[600,400]})),null,'two undimensioned cover values cannot be one class');
+ assert.equal(prove(factsPayload({coverAccession:'0000000001-26-000001'})),null,'a cover count from an older report does not describe the newest one');
+ assert.equal(prove(factsPayload({balance:0,average:1500})),null,'no balance-sheet count and a larger EPS share base is withheld');
+ assert.equal(prove(factsPayload({balance:0,average:1005})).totalCommonShares,1000,'the EPS share base can confirm the count when the balance line is split by class');
+ assert.equal(prove(factsPayload({minority:300})),null,'material outside owners of the operating business (Up-C) are withheld');
+ const snapshot={cik:1,asOf,price:10,marketCap:10000,issuerCommonListingCount:1,equityCapitalizationReview:single,provenance:{price:quote,marketCap:quote}};
+ assert.equal(hasReviewedEquityCapitalization(snapshot),true);
+ assert.equal(hasReviewedEquityCapitalization({...snapshot,marketCap:15000}),false,'vendor capitalization implying another share count is withheld');
+ assert.equal(hasReviewedEquityCapitalization({...snapshot,issuerCommonListingCount:2}),false);
+});
+
+test('reverse splits are reconciled, and a split near a reported date is never called dilution or none',()=>{
+ const raw={...sec({source:'SEC reported share ratio; corporate actions unverified',periodStart:'2025-06-30'}),dependencies:[sec({periodStart:undefined,periodEnd:'2025-06-30',availableAt:'2025-08-01T00:00:00Z'}),sec({periodStart:undefined})]};
+ const row={symbol:'SYN',asOf,shareCountRatio:.105,dilution:-.895,splitAdjusted:false,provenance:{shareCountRatio:raw,dilution:raw}};
+ const reverse=reviewShareSplits(row,[{date:'2026-01-15',factor:.1}],'2025-06-01','2026-10-02',chart);
+ assert.equal(hasVerifiedShareRatio(reverse),true);assert.ok(Math.abs(reverse.dilution-.05)<1e-12,'a 1-for-10 reverse split plus 5% issuance is 5% dilution');
+ const ambiguous=reviewShareSplits(row,[{date:'2026-07-15',factor:.1}],'2025-06-01','2026-10-02',chart);
+ assert.equal(hasVerifiedShareRatio(ambiguous),false,'a split after the period end but before filing may already be in the count');
+ const unreviewed=company({cap:3000,current:{revenue:100,netIncome:10,assets:100,equity:50}});unreviewed.splitAdjusted=false;
+ assert.equal(readCompanyMetrics(unreviewed).read('dilution').value,null);
+ const payload={cik:1,facts:{dei:{EntityCommonStockSharesOutstanding:{units:{shares:[{end:'2025-07-25',val:100,filed:'2025-08-01',accn:'a',form:'10-Q'},{end:'2026-07-25',val:110,filed:'2026-08-01',accn:'b',form:'10-Q'},{end:'2025-07-25',val:1000,filed:'2026-08-01',accn:'b',form:'10-Q'}]}}}}};
+ const change=secAnnualShareChange(1,payload,asOf,asOf);assert.ok(Math.abs(change.ratio-1.1)<1e-12,'the first-filed count is used, not a later restatement');
+});
