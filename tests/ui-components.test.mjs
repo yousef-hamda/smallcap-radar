@@ -127,8 +127,8 @@ test('a dated saved profile cannot replace a newer completed-session quote',asyn
 test('company profile consumes only the canonical Opportunity evaluation',async()=>{
  const source=await readFile(path.join(root,'app/company-sheet.tsx'),'utf8');
  const route=await readFile(path.join(root,'app/api/company/route.ts'),'utf8');
- assert.match(source,/opportunityEvaluation\.factors\.map/);
- assert.match(source,/opportunityEvaluation\.score\.toFixed\(2\)/);
+ assert.match(source,/opportunityEvaluation\.factors\.filter\(f=>!isExcludedFactor\(f\)\)\.map/);
+ assert.match(source,/displayScore\(opportunityEvaluation\)/);assert.doesNotMatch(source,/opportunityEvaluation\.score\b/,'a raw score is never shown directly');
  assert.match(source,/أدلة القوة المالية والسيولة/);assert.match(source,/unrestrictedCash/);assert.match(source,/النقص يقلل تغطية الأدلة المصدرية للعامل/);
  assert.doesNotMatch(source,/evaluateStrategy|SPECS\.(core|bounce)|فرص الارتداد|القيمة الأساسية/);
  assert.match(route,/evaluateOpportunityDossier\(snapshot,opportunityDossierFromSnapshot\(snapshot\)\)/);
@@ -157,9 +157,9 @@ test('company profile exposes collapsed Arabic availability diagnostics only for
 test('radar displays numeric research scores, original ranks and separate session and snapshot dates',async()=>{
  const source=await readFile(path.join(root,'app/page.tsx'),'utf8');
  const storage=await readFile(path.join(root,'lib/storage.ts'),'utf8');
- assert.match(source,/e\.score\.toFixed\(2\)/);
- assert.match(source,/درجة التقييم الموزونة/);assert.match(source,/rank:payload\.rankPositions\?\.\[index\]/);
- assert.match(source,/في القائمة الكاملة/);assert.match(source,/مدخلات التقييم الآلي \{e\.modelInputCoveragePct\.toFixed\(0\)\}%/);assert.match(source,/مراجعة المصادر \{e\.coveragePct\.toFixed\(0\)\}%/);
+ assert.match(source,/<RatingScore evaluation=\{e\}/);assert.doesNotMatch(source,/e\.score\b/,'a raw score is never shown directly');
+ assert.match(source,/rank:payload\.rankPositions\?\.\[index\]/);
+ assert.match(source,/سهمًا لها درجة/);assert.match(source,/coverageText\(e\)/);assert.match(source,/مراجعة المصادر \{e\.coveragePct\.toFixed\(0\)\}%/);
  assert.match(source,/تغير آخر جلسة/);assert.match(source,/لقطة البيانات <time dir="ltr">\{day\(s\.asOf\)\}/);
  assert.match(storage,/ROW_NUMBER\(\) OVER/);assert.match(storage,/symbol COLLATE BINARY ASC/);
  assert.match(storage,/ensureRunEvaluations/);
@@ -180,15 +180,15 @@ test('stock card keeps a newer verified close even when its daily change is miss
 
 test('research-fit control keeps the full rank and names the evidence-limited view',async()=>{
  const [page,route,storage]=await Promise.all(['app/page.tsx','app/api/radar/route.ts','lib/storage.ts'].map(file=>readFile(path.join(root,file),'utf8')));
- assert.match(page,/\[researchFit,setResearchFit\]=useState\(true\)/);
+ assert.match(page,/\[listMode,setListMode\]=useState<ListMode>\('scored'\)/);
  assert.match(page,/fit=research/);
- assert.match(page,/aria-pressed=\{researchFit\}/);
+ assert.match(page,/aria-pressed=\{listMode===mode\}/);
  assert.match(page,/قائمة بحث أولية وليست فرص شراء مؤكدة/);
  assert.match(page,/بيانات السوق قد تكون حقوق استخدامها غير محسومة/);
  assert.match(page,/rank:payload\.rankPositions\?\.\[index\]/);
  assert.match(route,/researchFit:activeStrategy==='opportunity'&&url\.searchParams\.get\('fit'\)==='research'/);
  assert.match(storage,/INDEXED BY opportunity_research_fit_idx JOIN fundamental_snapshots/);
- assert.match(storage,/r\.research_fit=1 AND \(\?='' OR instr\(lower\(s\.symbol\),\?\)>0 OR instr\(lower\(json_extract\(s\.payload,'\$\.name'\)\),\?\)>0\) ORDER BY r\.research_fit_financing_pass DESC,r\.rank_position LIMIT \? OFFSET \?/);
+ assert.match(storage,/r\.research_fit=1\$\{ratingSql\} AND \$\{searchSql\} ORDER BY r\.rank_position LIMIT \? OFFSET \?/);
 });
 
 test('profile renders sourced financial-strength gaps without filling missing figures with zero',async()=>{
@@ -393,12 +393,12 @@ test('unified opportunity view displays final grades and complete ranking',async
  const source=await readFile(path.join(root,'app/page.tsx'),'utf8');
  assert.match(source,/strategy=\$\{view==='opportunity'\?'opportunity':view\}/);
  assert.match(source,/state=\$\{opportunityState\}/);
- assert.match(source,/e\.state===opportunityState/);
- assert.match(source,/e\.score\.toFixed\(2\)/);
+ assert.match(source,/listStatuses\[listMode\]\.includes\(ratingStatusOf\(e\)\)/);
+ assert.match(source,/<RatingScore evaluation=\{e\}/);assert.doesNotMatch(source,/e\.score\b/,'a raw score is never shown directly');
  assert.match(source,/className="card-open"/);
  assert.match(source,/className="copy-button"/);
  assert.match(source,/className=\{`star-button/);
- assert.match(source,/الترتيب النهائي لجميع الأسهم/);assert.doesNotMatch(source,/ليست درجة نهائية|نقاط موثقة مؤقتة/);
+ assert.match(source,/الشركات ذات البيانات الكافية أولًا، ثم ذات البيانات الجزئية/);assert.doesNotMatch(source,/ليست درجة نهائية|نقاط موثقة مؤقتة/);
  assert.match(source,/useState<OpportunityState>\('ranked'\)/);
  assert.match(source,/visibleEvaluated\.map\(\(\{s,e,rank\}\)=>/);
  assert.match(source,/visibleEvaluated\.length\} نتيجة معروضة/);
@@ -420,7 +420,7 @@ test('opportunity report uses the unified evaluation and factor blockers',async(
  assert.match(route,/requestedStrategy!=='opportunity'/);
  assert.match(route,/OPPORTUNITY_SPEC\.factors/);
  assert.match(component,/evaluation\.factors\.map/);
- assert.match(component,/opportunityStateText/);
+ assert.match(component,/ratingStatusText\[ratingStatusOf\(evaluation\)\]/);assert.match(component,/scoreText\(evaluation\)/);
  assert.match(component,/هذه الجولة لا تزال قيد التنفيذ/);
  assert.match(component,/stillRunning\?10_000:5_000/);
  assert.match(component,/evaluation_pending/);
@@ -448,7 +448,7 @@ test('saved favorites render before the optional quote fetch, including when a p
 test('a portfolio profile retains a visible chart and retry when its canonical fetch fails',async()=>{
  const source=await readFile(path.join(root,'app/company-sheet.tsx'),'utf8');
  assert.match(source,/s&&!opportunityEvaluation&&<div className="sheet-scroll"/);
- assert.match(source,/التقييم النهائي غير متاح في هذه اللقطة/);
+ assert.match(source,/التقييم غير متاح في هذه اللقطة/);
  assert.match(source,/ما زالت بيانات الشركة المحفوظة معروضة.*<button onClick=\{onRetry\}>إعادة المحاولة<\/button>/s);
 });
 
@@ -470,7 +470,7 @@ test('portfolio search clears stale results and aborts superseded account reads'
 test('direct ticker lookup opens the same loading and retryable profile flow as a ranked row',async()=>{
  const [source,module]=await Promise.all([readFile(path.join(root,'app/page.tsx'),'utf8'),vite.ssrLoadModule('/app/page.tsx')]);
  assert.match(source,/await openCompany\(\{symbol,name:symbol,asOf:new Date\(\)\.toISOString\(\),provenance:\{\}\}\)/);
- assert.match(source,/setSelected\(s\);setSelectedOpportunity\(ratedRows\.find/);
+ assert.match(source,/setSelected\(s\);setSelectedOpportunity\(null\);setPreview\(ratedRows\.find/);
  assert.match(source,/setDetailLoading\(true\);setDetailError\(''\)/);
  assert.equal(module.isTickerSearch('3M'),true);
  assert.equal(module.isTickerSearch('SOFI'),true);
@@ -647,4 +647,45 @@ test('portfolio purchase totals add fees, skip sales and never hide a missing sh
  assert.deepEqual(purchaseTotals([]),{count:0,usd:0,ils:0,missing:0});
  const source=await readFile(path.join(root,'app/portfolio-view.tsx'),'utf8');
  assert.match(source,/totals\.missing \? `مبلغ الشيكل لا يشمل/);assert.match(source,/aria-label="تحديث أسعار المراكز المفتوحة"/);assert.match(source,/السعر الآن/);
+});
+
+test('a listing without a score shows words, never zero, and no text suggests a chance of profit',async()=>{
+ const {RatingScore,scoreText,notRatedReason,factorEvidence,isExcludedFactor}=await vite.ssrLoadModule('/app/rating-display.tsx');
+ const render=(evaluation,securityType)=>renderToStaticMarkup(React.createElement(RatingScore,{evaluation,securityType}));
+ const full=render({score:81.234,ratingStatus:'rated',dataCoveragePct:92});assert.match(full,/81\.23/);assert.match(full,/تغطية البيانات 92%/);assert.doesNotMatch(full,/بيانات جزئية/);
+ const partial=render({score:60,ratingStatus:'partial',dataCoveragePct:70});assert.match(partial,/60\.00/);assert.match(partial,/بيانات جزئية/);
+ const none=render({score:0,ratingStatus:'insufficient',dataCoveragePct:30});assert.match(none,/لا تتوفر بيانات كافية/);assert.doesNotMatch(none,/0\.00|\/ 100/);
+ const warrant=render({score:0,ratingStatus:'not-rated'},'warrant');assert.match(warrant,/غير مقيَّم/);assert.match(warrant,/Warrant/);assert.doesNotMatch(warrant,/0\.00|\/ 100/);
+ assert.equal(new Set(['warrant','preferred','unit','right','common'].map(notRatedReason)).size,5);
+ const legacy=render({score:44.5,modelInputCoveragePct:61});assert.match(legacy,/44\.50/);assert.match(legacy,/درجة التقييم الموزونة/);
+ assert.equal(scoreText({score:0,ratingStatus:'not-rated'}),'غير مقيَّم');assert.equal(scoreText({score:7,ratingStatus:'rated'}),'7.00 / 100');
+ const factor={id:'valuation',weight:25,calculation:{inputs:[{name:'p-fcf:grade',value:7},{name:'ev-sales:grade',value:'missing-zero'},{name:'p-fcf:weight',value:3}]}};
+ assert.deepEqual(factorEvidence(factor,{'p-fcf':'السعر إلى التدفق'},{}),{used:['السعر إلى التدفق'],missing:['ev-sales']});
+ assert.equal(isExcludedFactor({...factor,excluded:true}),true);assert.equal(isExcludedFactor({...factor,weight:0}),true);assert.equal(isExcludedFactor(factor),false);
+});
+
+test('the results record shows its short history, missing prices and first due date',async()=>{
+ const {ScoreboardBody}=await vite.ssrLoadModule('/app/scoreboard-view.tsx');
+ const group=mean=>({stocks:10,mean,median:mean}),none={stopped:0,gap:0,noHistory:0,splitsUnverified:0};
+ const empty=horizon=>({horizon,dates:0,separateWindows:0,enough:false,observations:0,missing:0,missingReasons:none,groups:Array.from({length:5},()=>({stocks:0,mean:null,median:null})),mean:null,median:null,spyMean:null,topMinusBottom:null,beatSpy:null,spearman:null,nextDue:'2027-01-18'});
+ const board={minimumDates:20,minimumWindows:6,lists:0,firstDate:null,lastDate:null,latest:null,days:[],horizons:[20,60,126].map(empty)};
+ const render=value=>renderToStaticMarkup(React.createElement(ScoreboardBody,{board:value}));
+ assert.match(render(board),/لم تُحفظ أي قائمة بعد/);
+ const waiting={...board,lists:1,firstDate:'2026-12-17',latest:{total:7,rated:2,partial:3,insufficient:1,notRated:1},days:[{date:'2026-12-17',measured:[]}]};
+ assert.match(render(waiting),/أول النتائج مستحقة نحو <time dir="ltr">2027-01-18/);
+ const measured={...waiting,horizons:[{...empty(20),dates:3,separateWindows:1,observations:50,missing:4,missingReasons:{...none,stopped:4},groups:[.04,.02,0,-.01,-.03].map(group),spyMean:.01,topMinusBottom:.07,beatSpy:.5,spearman:.12},empty(60),empty(126)]};
+ const html=render(measured);assert.match(html,/سجل قصير، لا يكفي للحكم/);assert.match(html,/توقف التداول: 4/);assert.match(html,/الخُمس الأعلى رتبة/);assert.match(html,/قبل التكاليف/);
+ assert.doesNotMatch(render({...measured,horizons:[{...measured.horizons[0],dates:30,separateWindows:7,enough:true},empty(60),empty(126)]}),/سجل قصير، لا يكفي للحكم/);
+});
+
+test('the preview server compresses large text only when asked and leaves downloads alone',async()=>{
+ const [{compressResponse},http,zlib]=await Promise.all([vite.ssrLoadModule('/build/compress-responses.ts'),import('node:http'),import('node:zlib')]);
+ const text=JSON.stringify({text:'سهم '.repeat(50_000)});
+ const server=http.createServer(async(request,response)=>{compressResponse(request,response);const small=request.url==='/small';response.writeHead(200,{'Content-Type':request.url==='/image'?'image/png':'application/json',Vary:'Cookie',...(small?{'Content-Length':'2'}:{}),...(request.url==='/download'?{'Content-Disposition':'attachment'}:{})});if(small)return response.end('{}');for(let index=0;index<text.length;index+=20_000)if(!response.write(text.slice(index,index+20_000)))await new Promise(resolve=>response.once('drain',resolve));response.end();});
+ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+ const get=(url,headers={})=>new Promise((resolve,reject)=>http.get({port:server.address().port,host:'127.0.0.1',path:url,headers},response=>{const chunks=[];response.on('data',chunk=>chunks.push(chunk));response.on('end',()=>resolve({headers:response.headers,body:Buffer.concat(chunks)}));}).on('error',reject));
+ try{
+  const gzip=await get('/',{'accept-encoding':'gzip, br'});assert.equal(gzip.headers['content-encoding'],'gzip');assert.equal(gzip.headers.vary,'Cookie, Accept-Encoding');assert.equal(zlib.gunzipSync(gzip.body).toString(),text);assert(gzip.body.length<text.length/10);
+  for(const [url,headers]of [['/',{}],['/small',{'accept-encoding':'gzip'}],['/image',{'accept-encoding':'gzip'}],['/download',{'accept-encoding':'gzip'}]])assert.equal((await get(url,headers)).headers['content-encoding'],undefined,url);
+ }finally{server.close();}
 });

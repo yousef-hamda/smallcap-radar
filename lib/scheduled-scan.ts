@@ -5,6 +5,8 @@ import {db,ensureSchema,currentHash,advanceRunEvaluationsBatch,publishResearchFi
 import {opportunitySpecHash} from './opportunity-spec';
 import {processScanBatch,startScan} from './scanner';
 
+const EVALUATION_BUDGET_MS=15_000;
+
 /** One bounded tick; durable scanner leases arbitrate scheduler, browser and batons. */
 export async function scheduledScanTick(now=Date.now(),capacity?:{reusableBytes:number;filesystemFreeBytes:number}) {
  await ensureSchema();
@@ -19,7 +21,15 @@ export async function scheduledScanTick(now=Date.now(),capacity?:{reusableBytes:
  // active: otherwise they stay half calculated until that scan ends.
  const candidate=await db().prepare("SELECT r.id,v.revision,v.rubric_hash,COALESCE(rv.revision,0) AS current_revision FROM strategy_runs r LEFT JOIN opportunity_rank_versions v ON v.run_id=r.id LEFT JOIN opportunity_rating_versions rv ON rv.run_id=r.id WHERE r.status IN ('complete','partial') AND (r.stage>=13 OR r.source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) AND NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=r.id AND j.phase='failed' AND j.rubric_hash=? AND j.expected_revision=COALESCE(rv.revision,0)) ORDER BY CASE WHEN r.source LIKE '%· full' THEN 0 ELSE 1 END,r.updated_at DESC,r.created_at DESC LIMIT 1").bind(opportunitySpecHash()).first() as any;
  if(candidate&&(!candidate.rubric_hash||candidate.rubric_hash!==opportunitySpecHash()||Number(candidate.revision)!==Number(candidate.current_revision))){
-  try{const evaluationRepair=await advanceRunEvaluationsBatch(String(candidate.id),80);if(!active||!evaluationRepair.busy&&!(evaluationRepair as any).failed)return {evaluationRepair};}
+  // Slices run back to back for a few seconds: one 80-row slice per two-second
+  // tick left a whole run's ratings half calculated for many minutes.
+  try{let evaluationRepair=await advanceRunEvaluationsBatch(String(candidate.id),80);const started=Date.now();
+   // A slice that leaves the phase and cursor unchanged made no progress; stop
+   // rather than spin until the budget runs out.
+   for(let previous='';!evaluationRepair.done&&!evaluationRepair.busy&&!(evaluationRepair as any).failed&&Date.now()-started<EVALUATION_BUDGET_MS;){
+    const position=`${evaluationRepair.phase}:${evaluationRepair.cursor}`;if(position===previous)break;previous=position;
+    evaluationRepair=await advanceRunEvaluationsBatch(String(candidate.id),80);
+   }if(!active||!evaluationRepair.busy&&!(evaluationRepair as any).failed)return {evaluationRepair};}
   // A broken old scan must not stop the active one from collecting data.
   catch(error){if(!active)throw error;console.error('[scheduler] rating repair failed',error instanceof Error?error.message.slice(0,200):'unknown');}
  }

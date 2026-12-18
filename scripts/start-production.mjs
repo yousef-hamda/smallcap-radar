@@ -3,12 +3,14 @@ import {readStorageCapacity,removeLocalTraceStore} from './storage-capacity.mjs'
 import {spawn} from 'node:child_process';
 import {setTimeout as delay} from 'node:timers/promises';
 import {schedulerDelay} from './scheduler-policy.mjs';
+import {startSecBulk} from './sec-bulk-server.mjs';
 
 try{if(removeLocalTraceStore(process.env.RAILWAY_VOLUME_MOUNT_PATH))console.log('[storage] removed local debug traces');}catch(error){console.error('[storage] debug trace removal failed',error instanceof Error?error.name:'UnknownError');}
-const child=spawn(process.execPath,['node_modules/vite/bin/vite.js','preview'],{stdio:'inherit',env:{...process.env,CLOUDFLARE_INCLUDE_PROCESS_ENV:'true',WRANGLER_LOG_PATH:'.wrangler/wrangler.log'}});
+const secBulk=await startSecBulk();
+const child=spawn(process.execPath,['node_modules/vite/bin/vite.js','preview'],{stdio:'inherit',env:{...process.env,...secBulk?.env,CLOUDFLARE_INCLUDE_PROCESS_ENV:'true',WRANGLER_LOG_PATH:'.wrangler/wrangler.log'}});
 let stopped=false;
-for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>{stopped=true;child.kill(signal);});
-child.on('exit',(code)=>{stopped=true;process.exit(code??1);});
+for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>{stopped=true;secBulk?.stop();child.kill(signal);});
+child.on('exit',(code)=>{stopped=true;secBulk?.stop();process.exit(code??1);});
 // Local development has no scheduler unless explicitly enabled. Production runs
 // unattended; its secret never appears in URLs, process arguments or logs.
 if(process.env.RAILWAY_VOLUME_MOUNT_PATH||process.env.RADAR_SCHEDULER_ENABLED==='1') {

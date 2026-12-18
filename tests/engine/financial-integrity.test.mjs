@@ -244,7 +244,11 @@ test('browser uses canonical grades from newer rubric releases without recalcula
  const snapshot=valuationFixture(),evaluation=evaluateOpportunity(snapshot),compact={symbol:snapshot.symbol,name:snapshot.name,asOf:snapshot.asOf,provenance:{}};
  const newer={...evaluation,hash:'future-release',evaluationHash:'future-release:stable'};
  assert.equal(canonicalRating(compact,newer),newer);
- for(const invalid of [{...newer,score:newer.score+1},{...newer,asOf:'2020-01-01'},{...newer,factors:newer.factors.slice(0,7)}])assert.throws(()=>canonicalRating(compact,invalid));
+ // Replaced: evaluations carrying ratingStatus are checked server-side by
+ // isCurrentOpportunityEvaluation; the browser checks identity and ranges only.
+ assert.ok(newer.ratingStatus);
+ for(const invalid of [{...newer,ratingStatus:'rated',score:101},{...newer,ratingStatus:'rated',score:Number.NaN},{...newer,ratingStatus:'unknown-tier'},{...newer,dataCoveragePct:120},{...newer,asOf:'2020-01-01'},{...newer,evaluationHash:'other:stable'},{...newer,factors:undefined}])assert.throws(()=>canonicalRating(compact,invalid));
+ const legacy={...newer};delete legacy.ratingStatus;assert.throws(()=>canonicalRating(compact,legacy),'without a status the fixed-weight check still applies');
  assert.throws(()=>canonicalRating(compact,undefined));
 });
 

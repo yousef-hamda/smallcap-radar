@@ -531,7 +531,7 @@ test('historical scan report counts the same saved rubric states it displays',as
  await finishEvaluation('report-retired');
  const response=await reportGET(new Request('https://radar.test/api/scan-report?runId=report-retired&strategy=opportunity'));
  assert.equal(response.status,200);const report=await response.json();
- assert.deepEqual(report.counts,{total:2,passed:2,failed:0,unknown:0,withEvidence:0,stale:true});
+ assert.deepEqual(report.counts,{total:2,passed:2,failed:0,unknown:0,withEvidence:0,stale:true,ratings:{rated:2,partial:0,insufficient:0,'not-rated':0}});
  assert.deepEqual(report.rows.map(row=>row.evaluation.state),['ranked','ranked']);
  assert.equal(report.blockers.find(blocker=>blocker.id==='sec-concept-conflict')?.count,1);
  await db().prepare("DELETE FROM fundamental_snapshots WHERE run_id='report-retired'").run();
@@ -901,10 +901,10 @@ test('15000 directory rows use bounded durable pages and resume quote progress',
   const initialized=await processScanBatch('large-directory');assert.equal(initialized.run.total,15000);assert.equal(initialized.run.stage,1);
   const max=sqlite.prepare("SELECT MAX(length(payload)) AS bytes,COUNT(*) AS pages FROM raw_cache WHERE key LIKE 'universe:large-directory:quotes:%'").get();assert.equal(max.pages,150);assert(max.bytes<1_000_000);
   let ratingProgress;for(let chunk=0;chunk<188;chunk++)ratingProgress=await publishDirectoryRatings(initialized.run,100);let repairTicks=0,finalRankMs=0;while(!ratingProgress.done&&repairTicks++<1000){const publishing=ratingProgress.phase==='publish',started=Date.now();ratingProgress=await publishDirectoryRatings(initialized.run,100);if(publishing)finalRankMs=Date.now()-started;}assert.equal(ratingProgress.done,true);assert(finalRankMs<10_000,`15,000-row atomic rank publication took ${finalRankMs}ms`);console.log(`15,000-row atomic rank publication: ${finalRankMs}ms`);
-  const pendingAggregates=await readState({runId:'large-directory:ratings-v5',limit:1});assert.equal(pendingAggregates.aggregatesReady,false);assert.equal(pendingAggregates.summary.opportunityRanked,null);assert.equal(pendingAggregates.coverage,null);
-  const pendingReport=await reportGET(new Request('https://radar.test/api/scan-report?runId=large-directory:ratings-v5&strategy=opportunity&offset=0'));assert.equal(pendingReport.status,200);const pendingReportPayload=await pendingReport.json();assert.equal(pendingReportPayload.aggregatesReady,false);assert.equal(pendingReportPayload.counts,null);assert.deepEqual(pendingReportPayload.blockers,[]);
-  let aggregates=await publishRunAggregatesBatch('large-directory:ratings-v5',100),aggregateTicks=1;while(!aggregates.done&&aggregateTicks++<200)aggregates=await publishRunAggregatesBatch('large-directory:ratings-v5',100);assert.equal(aggregates.done,true);const persistedAggregate=sqlite.prepare("SELECT complete,json_extract(summary_json,'$.summary.total') AS total,json_extract(summary_json,'$.summary.opportunityRanked') AS ranked,cursor_symbol FROM opportunity_run_aggregates WHERE run_id='large-directory:ratings-v5'").get();assert.equal(persistedAggregate.total,15000);assert.equal(persistedAggregate.ranked,15000,JSON.stringify(persistedAggregate));
-  const ratings=await readState({runId:'large-directory:ratings-v5',limit:1});assert.equal(ratings.summary.total,15000);assert.equal(ratings.summary.opportunityRanked,15000);assert.equal(ratings.summary.missingFactorScores,0);assert.equal(ratings.summary.missingFinalGrades,0);assert.equal(ratings.storedEvaluations[0].opportunity.factors.length,8);assert.equal(ratings.rankPositions[0],1);assert.notEqual(ratings.run.id,ratings.dataRunId,'complete directory publication does not hide ongoing acquisition');
+  const pendingAggregates=await readState({runId:'large-directory:ratings-v6',limit:1});assert.equal(pendingAggregates.aggregatesReady,false);assert.equal(pendingAggregates.summary.opportunityRanked,null);assert.equal(pendingAggregates.coverage,null);
+  const pendingReport=await reportGET(new Request('https://radar.test/api/scan-report?runId=large-directory:ratings-v6&strategy=opportunity&offset=0'));assert.equal(pendingReport.status,200);const pendingReportPayload=await pendingReport.json();assert.equal(pendingReportPayload.aggregatesReady,false);assert.equal(pendingReportPayload.counts,null);assert.deepEqual(pendingReportPayload.blockers,[]);
+  let aggregates=await publishRunAggregatesBatch('large-directory:ratings-v6',100),aggregateTicks=1;while(!aggregates.done&&aggregateTicks++<200)aggregates=await publishRunAggregatesBatch('large-directory:ratings-v6',100);assert.equal(aggregates.done,true);const persistedAggregate=sqlite.prepare("SELECT complete,json_extract(summary_json,'$.summary.total') AS total,json_extract(summary_json,'$.summary.opportunityRanked') AS ranked,cursor_symbol FROM opportunity_run_aggregates WHERE run_id='large-directory:ratings-v6'").get();assert.equal(persistedAggregate.total,15000);assert.equal(persistedAggregate.ranked,15000,JSON.stringify(persistedAggregate));
+  const ratings=await readState({runId:'large-directory:ratings-v6',limit:1});assert.equal(ratings.summary.total,15000);assert.equal(ratings.summary.opportunityRanked,15000);assert.equal(ratings.summary.missingFactorScores,0);assert.equal(ratings.summary.missingFinalGrades,0);assert.equal(ratings.storedEvaluations[0].opportunity.factors.length,8);assert.equal(ratings.rankPositions[0],1);assert.notEqual(ratings.run.id,ratings.dataRunId,'complete directory publication does not hide ongoing acquisition');
   for(let page=0;page<150;page++){const result=await processScanBatch('large-directory');assert.equal(result.run.stage,page===149?4:1);if(page<149)assert.equal(result.run.offset,(page+1)*100);}
   assert.equal(sqlite.prepare("SELECT universe FROM strategy_runs WHERE id='large-directory'").get().universe,'paged-v2');
   await db().prepare("UPDATE strategy_runs SET stage=9,offset=1200 WHERE id='large-directory'").run();
@@ -977,7 +977,8 @@ test('research-fit pages retain canonical scores and ranks while requiring curre
  assert.equal(secondResponse.status,200);const second=await secondResponse.json();
  const third=await (await GET(new Request(`https://radar.test/api/radar?fit=research&limit=1&offset=2&${pin}`))).json();
  const rows=[...first.snapshots,...second.snapshots,...third.snapshots];
- assert.deepEqual(rows.map(row=>row.symbol),[...eligible].map(symbol=>({symbol,...fullBySymbol.get(symbol),financing:full.storedEvaluations[full.snapshots.findIndex(snapshot=>snapshot.symbol===symbol)].opportunity.checks.some(check=>check.id==='thesis-financing'&&check.status==='PASS')})).sort((left,right)=>Number(right.financing)-Number(left.financing)||left.rank-right.rank).map(row=>row.symbol));
+ // Deliberate change: this view keeps the original order; financing review no longer jumps the queue.
+ assert.deepEqual(rows.map(row=>row.symbol),[...eligible].map(symbol=>({symbol,...fullBySymbol.get(symbol)})).sort((left,right)=>left.rank-right.rank).map(row=>row.symbol));
  assert.equal(third.page.hasMore,false);
  for(const page of [first,second,third]){
   assert.equal(page.summary.total,8);
@@ -1129,7 +1130,7 @@ test('compact cards preserve canonical score identity while removing raw researc
  const complete=await readState({limit:10}),compact=await readState({limit:10,view:'compact'});
  assert.deepEqual(compact.release,complete.release);assert.deepEqual(compact.rankPositions,complete.rankPositions);
  for(let index=0;index<complete.snapshots.length;index++){
-  assert.equal(compact.snapshots[index].opportunityResearch,undefined);assert(compact.snapshots[index].operatingSignals);
+  assert.equal(compact.snapshots[index].opportunityResearch,undefined);assert.equal(compact.snapshots[index].operatingSignals,undefined,'cards send only what they show');
   const left=compact.storedEvaluations[index].opportunity,right=complete.storedEvaluations[index].opportunity;
   assert.equal(left.score,right.score);assert.equal(left.evaluationHash,right.evaluationHash);assert.equal(left.snapshotHash,right.snapshotHash);
   assert.deepEqual(left.factors.map(f=>[f.id,f.score,f.points]),right.factors.map(f=>[f.id,f.score,f.points]));
@@ -1291,7 +1292,7 @@ test('active inventory repair appends listings without losing provider cursor, r
   const run=await db().prepare('SELECT * FROM strategy_runs WHERE id=?').bind(id).first();assert.equal(run.total,3);assert.equal(run.stage,5);assert.equal(run.offset,1);assert.equal(run.directory_version,1);assert.equal(run.retry_queue,original.retry_queue);
   const quote=JSON.parse((await db().prepare('SELECT payload FROM raw_cache WHERE key=?').bind(`universe:${id}:quotes:0`).first()).payload);assert.deepEqual(quote.map(row=>row.ticker),['KEEP','ABSENT','ADDED']);assert.equal(quote[0].price,3);assert.equal(quote[0].priceAvailableAt,old[0].priceAvailableAt);assert.equal(quote[0].exchange,'Texas Stock Exchange');assert.equal(quote[1].listingStatus,'not-confirmed-current');
   assert.equal((await db().prepare('SELECT payload FROM bulk_fundamentals WHERE run_id=? AND cik=1').bind(id).first()).payload,'{"revenue":123}');assert.equal(await reconcileAcquisitionDirectory(run),false);
-  let published=await publishDirectoryRatings(run,100,80),ticks=0;while(!published.done&&ticks++<20)published=await publishDirectoryRatings(run,100,80);assert.equal(published.done,true);const ranked=await readState({runId:id+':ratings-v5',limit:10});assert.equal(ranked.summary.total,3);assert.equal(ranked.summary.opportunityRanked,3);assert.equal(ranked.storedEvaluations.find((_,index)=>ranked.snapshots[index].symbol==='ABSENT').opportunity.score,0);
+  let published=await publishDirectoryRatings(run,100,80),ticks=0;while(!published.done&&ticks++<20)published=await publishDirectoryRatings(run,100,80);assert.equal(published.done,true);const ranked=await readState({runId:id+':ratings-v6',limit:10});assert.equal(ranked.summary.total,3);assert.equal(ranked.summary.opportunityRanked,3);assert.equal(ranked.storedEvaluations.find((_,index)=>ranked.snapshots[index].symbol==='ABSENT').opportunity.score,0);
  }finally{setUniverse([]);}
 });
 

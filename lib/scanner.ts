@@ -1,15 +1,21 @@
 import {scanCapacityPaused} from './scan-capacity';
 import {reconcileAcquisitionDirectory} from './directory-reconcile';
-import {publishDirectoryRatings} from './directory-rating';
+import {advanceDirectoryPublication} from './directory-rating';
+import {abandonQuoteRefresh,directoryRatingId,finishedQuotesTooStale,refreshStaleQuotes} from './quote-refresh';
 import { currentHash, db, ensureSchema, insertSnapshot, log } from './storage';
 import { companySnapshot, consumeProviderIssues, enrichSnapshotsWithSecOpportunity, historicalMarketData, HistoricalSessionsUnavailableError, quickSymbols, universe,yahooBulkQuotes } from './providers';
 import { fetchBulkFundamentals, fetchCompanyFactsFallback, needsCompanyFacts, preliminarySnapshot, type BulkFundamentals } from './bulk';
 import { opportunityHistoryMetrics, completedSessionQuote, reviewShareSplits, shareReviewHistoryDays } from './research';
 import { applyFinancingRisk } from './financing-risk';
-import {decodeHistoryCache,encodeHistoryCache} from './history-cache';
+import {secBulkEnabled,secBulkPresent} from './sec-bulk-client';
+import {decodeHistoryCache,encodeHistoryCache,incrementalHistoryDays,mergeRecentHistory} from './history-cache';
 
 const BATCH_SIZE = 1;
-const HISTORY_BATCH_SIZE = 18;
+// The two-second scheduler pause between ticks is paid per batch, so a wider
+// batch halves the idle time. Provider concurrency is unchanged, and no new
+// wave starts after the budget, which keeps slow providers inside the lease.
+const HISTORY_BATCH_SIZE = 36;
+const HISTORY_WAVE_BUDGET_MS = 25_000;
 const PROVIDER_CONCURRENCY = 6;
 const SCORE_BATCH_SIZE = 200;
 // This stage was paying a full scheduler round trip for every 12 issuers.
@@ -17,6 +23,14 @@ const SCORE_BATCH_SIZE = 200;
 // durable cursor per tick to reduce scheduler/D1 overhead between fetch waves.
 const COMPANY_FACTS_BATCH_SIZE = 36;
 const OPPORTUNITY_BATCH_SIZE = 8;
+// With the bulk copy an issuer needs no metadata request, and its archived
+// filing documents none either; most of a batch finishes from local data.
+// Later waves start only within the budget, so slow live requests still end
+// well inside the 90-second lease. Live SEC traffic stays under the shared
+// 8 requests/second slot queue whatever the batch size.
+const COMPANY_FACTS_BULK_BATCH_SIZE = 90;
+const OPPORTUNITY_BULK_BATCH_SIZE = 24;
+const SEC_WAVE_BUDGET_MS = 20_000;
 // The durable SEC request queue caps aggregate traffic at 8 requests/sec,
 // below SEC's 10 requests/sec fair-access ceiling. Use its full bounded batch
 // concurrently rather than waiting through two groups of four issuer lookups.
@@ -68,7 +82,7 @@ async function universePage(runId:string,kind:string,index:number){const row=awa
 async function runCompanies(run:any){
  if(!['paged-v1','paged-v2'].includes(run.universe))return JSON.parse(run.universe||'[]');
  if(run.stage===4){const row=await db().prepare('SELECT payload FROM raw_cache WHERE key=?').bind(`universe:${run.id}:ciks`).first() as any;return JSON.parse(row?.payload||'[]').map((cik:number)=>({cik}));}
- const count=run.stage===9?SCORE_BATCH_SIZE:run.stage===5?COMPANY_FACTS_BATCH_SIZE:run.stage===11?OPPORTUNITY_BATCH_SIZE:run.source.includes('quick')?BATCH_SIZE:HISTORY_BATCH_SIZE;
+ const count=run.stage===9?SCORE_BATCH_SIZE:run.stage===5?COMPANY_FACTS_BULK_BATCH_SIZE:run.stage===11?OPPORTUNITY_BULK_BATCH_SIZE:run.source.includes('quick')?BATCH_SIZE:HISTORY_BATCH_SIZE;
  const kind=run.stage===10?'history':run.stage===11?'opportunity':'candidates';
  const companies:any[]=[];
  const pageSize=universePageSize(run),start=Math.floor(run.offset/pageSize),end=Math.floor(Math.min(run.total-1,run.offset+count-1)/pageSize);
@@ -92,6 +106,23 @@ export function historyCandidate(snapshot: any) {
   // security class is unresolved. Data acquisition must not silently narrow
   // the universe; the evaluator controls eligibility after identity review.
   return typeof snapshot?.symbol === 'string' && !!snapshot.symbol.trim();
+}
+
+const NOT_RATED_TYPES:Record<string,string>={warrant:'ورقة شراء (warrant)',right:'حق اكتتاب',unit:'وحدة مركبة',preferred:'سهم ممتاز'};
+const HISTORY_SKIPPED='لم يُطلب تاريخ الأسعار: ';
+/** Listed issues that are never rated need no price history. They stay in the
+ * list with this reason; an unresolved type is still fetched. */
+export const historySkipReason=(snapshot:any):string|null=>{const type=NOT_RATED_TYPES[String(snapshot?.securityType)];return type?`${HISTORY_SKIPPED}${type} لا يدخل في التقييم.`:null;};
+
+/** Request only the missing recent bars when the cached ones still agree. */
+async function scanHistory(ticker:string,now:string,lookbackDays:number):Promise<Awaited<ReturnType<typeof historicalMarketData>>>{
+  const row=await latestScanHistory(ticker),cached=row?await cachedMarketHistory(row.payload):null;
+  const days=cached?incrementalHistoryDays(cached,now,lookbackDays):null;
+  if(days!=null&&days<lookbackDays){
+    const merged=mergeRecentHistory(cached!,await historicalMarketData(ticker,now,days),now);
+    if(merged)return merged;
+  }
+  return historicalMarketData(ticker,now,lookbackDays);
 }
 
 export const publicRun = (run: any) => ({
@@ -173,13 +204,22 @@ export async function processScanBatch(runId: string) {
     return {run:publicRun(await database.prepare('SELECT * FROM strategy_runs WHERE id=?').bind(run.id).first()),done:false};
   }
 
-  if(!String(run.source).includes('quick')&&(run.stage===1||run.universe==='paged-v2')&&run.stage<13){
+  // Only after the quote stage: an early list built before it would repeat the
+  // previous run's prices under a new date.
+  if(!String(run.source).includes('quick')&&run.universe==='paged-v2'&&run.stage>=4&&run.stage<13){
+    const unchanged=async(extra:Record<string,unknown>)=>{await database.prepare('UPDATE strategy_runs SET lease_until=0 WHERE id=?').bind(run.id).run();return {run:publicRun(run),done:false,...extra};};
+    let capturedAt:string|undefined;
     try{
-      const ratingPublication=await publishDirectoryRatings(run,universePageSize(run));
-      if(!ratingPublication.done){await database.prepare('UPDATE strategy_runs SET lease_until=0 WHERE id=?').bind(run.id).run();return {run:publicRun(run),done:false,ratingPublication};}
+      const started=Date.now(),quoteRefresh=await refreshStaleQuotes(run,universePageSize(run));
+      if(!quoteRefresh.done||Date.now()-started>10_000)return unchanged({quoteRefresh:quoteRefresh.state});
+      capturedAt=quoteRefresh.state?.capturedAt;
     }catch(error){
-      return failDirectoryCheckpoint(run,initialQueue,error);
+      // Missing quote pages cannot be refreshed; the saved quotes keep their dates.
+      await abandonQuoteRefresh(run.id);
+      await log(run.id,'quotes',`Quote refresh failed: ${error instanceof Error?error.message:'unknown error'}`);
     }
+    const started=Date.now(),ratingPublication=await advanceDirectoryPublication(run,universePageSize(run),capturedAt);
+    if(!ratingPublication.done||Date.now()-started>10_000)return unchanged({ratingPublication});
   }
 
   if(run.stage===1){
@@ -256,7 +296,19 @@ export async function processScanBatch(runId: string) {
       return true;
     });
     const retrying = run.offset >= run.total;
-    const cursorEnd = Math.min(run.total, run.offset + COMPANY_FACTS_BATCH_SIZE);
+    let width = COMPANY_FACTS_BATCH_SIZE;
+    if (!retrying && secBulkEnabled()) {
+      // Widen the cursor while at most the usual number of issuers would still
+      // need a live request, so a tick never takes longer than it did before.
+      const window = companies.slice(run.offset, run.offset + COMPANY_FACTS_BULK_BATCH_SIZE);
+      const present = await secBulkPresent('companyfacts', [...new Set<number>(window.map((company: any) => Number(company?.cik)).filter((cik: number) => Number.isSafeInteger(cik) && cik > 0))]);
+      if (present) {
+        const live = new Set<number>(); width = 0;
+        for (const company of window) { const cik = Number(company?.cik); if (Number.isSafeInteger(cik) && cik > 0 && !present.has(cik) && !live.has(cik)) { if (live.size >= COMPANY_FACTS_BATCH_SIZE) break; live.add(cik); } width++; }
+        width = Math.max(1, width);
+      }
+    }
+    const cursorEnd = Math.min(run.total, run.offset + width);
     const listingJobs = retrying ? queue.slice(0, COMPANY_FACTS_BATCH_SIZE) : companies.slice(run.offset, cursorEnd).map((company: any) => ({ company, attempt: 0 }));
     const jobs: any[] = [];
     const batchJobCiks = new Set<number>();
@@ -331,7 +383,10 @@ export async function processScanBatch(runId: string) {
   }
 
   if (!isQuick && run.stage === 9) {
-    const rows = (await database.prepare('SELECT cik,payload FROM bulk_fundamentals WHERE run_id=?').bind(run.id).all()).results as any[];
+    // Read only this batch's issuers. Loading every saved issuer on each of ~40
+    // ticks parsed the whole table again each time.
+    const batchCiks=[...new Set<number>(companies.slice(run.offset,run.offset+SCORE_BATCH_SIZE).map((company:any)=>Number(company.cik)).filter((cik:number)=>Number.isSafeInteger(cik)&&cik>0))],rows:any[]=[];
+    for(let index=0;index<batchCiks.length;index+=90){const ciks=batchCiks.slice(index,index+90);rows.push(...(await database.prepare(`SELECT cik,payload FROM bulk_fundamentals WHERE run_id=? AND cik IN (${ciks.map(()=>'?').join(',')})`).bind(run.id,...ciks).all()).results as any[]);}
     const facts = new Map<number, BulkFundamentals>(),corruptCiks:number[]=[];
     for(const row of rows){const cik=Number(row.cik),parsed=parseStoredBulkFundamentals(cik,row.payload);if(parsed)facts.set(cik,parsed);else corruptCiks.push(cik);}
     if(corruptCiks.length){
@@ -373,7 +428,8 @@ export async function processScanBatch(runId: string) {
     const queue=JSON.parse(run.retry_queue||'[]');
     const jobs=retrying?queue.slice(0,HISTORY_BATCH_SIZE):companies.slice(run.offset,run.offset+HISTORY_BATCH_SIZE).map((company:any)=>({company,attempt:0}));
     const remaining=retrying?queue.slice(HISTORY_BATCH_SIZE):queue;
-    const entries=jobs.map((job:any)=>job.company);
+    let entries=jobs.map((job:any)=>job.company);
+    const started=Date.now();
     const now = new Date().toISOString();
     const benchmarkKey=`scan-history:v3:SPY:${now.slice(0,10)}`;
     let benchmark:Awaited<ReturnType<typeof historicalMarketData>>|null=null;
@@ -389,12 +445,14 @@ export async function processScanBatch(runId: string) {
     const rows=entries.length?(await database.prepare(`SELECT symbol,payload FROM fundamental_snapshots WHERE run_id=? AND symbol IN (${entries.map(()=>'?').join(',')})`).bind(run.id,...entries.map((c:any)=>c.ticker)).all()).results:[];
     const bySymbol=new Map<string,any>(rows.map((row:any)=>[row.symbol,row]));
     const outcomes:any[]=[];
-    for(let start=0;start<entries.length;start+=PROVIDER_CONCURRENCY)outcomes.push(...await Promise.all(entries.slice(start,start+PROVIDER_CONCURRENCY).map(async (company: any) => {
+    for(let start=0;start<entries.length&&(start===0||Date.now()-started<HISTORY_WAVE_BUDGET_MS);start+=PROVIDER_CONCURRENCY)outcomes.push(...await Promise.all(entries.slice(start,start+PROVIDER_CONCURRENCY).map(async (company: any) => {
       const row = bySymbol.get(company.ticker);
       if (!row) {await log(run.id,'history',`${company.ticker}: snapshot missing`);return {company,failed:true,retryable:false};}
       let snapshot = JSON.parse(row.payload);
       if (!historyCandidate(snapshot)) return { snapshot, company, skipped: true };
       snapshot.dataIssues=(snapshot.dataIssues??[]).filter((issue:string)=>!issue.startsWith('تعذّر تحميل تاريخ'));
+      const skipReason=historySkipReason(snapshot);
+      if(skipReason){snapshot.dataIssues=[...snapshot.dataIssues.filter((issue:string)=>!issue.startsWith(HISTORY_SKIPPED)),skipReason];return {snapshot,company};}
       const cacheKey=`scan-history:v3:${company.ticker}:${now.slice(0,10)}`;
       let retryable=true;
       try {
@@ -402,13 +460,13 @@ export async function processScanBatch(runId: string) {
         const lookbackDays=shareReviewHistoryDays(snapshot,now);
         const cachedHistory=cached&&Date.parse(now)-Date.parse(cached.retrieved_at)<24*60*60_000?await cachedMarketHistory(cached.payload):null;
         const reusable=cachedHistory&&(lookbackDays===550||(cachedHistory.requestedLookbackDays??550)>=lookbackDays);
-        const historical:Awaited<ReturnType<typeof historicalMarketData>>=reusable?cachedHistory:await historicalMarketData(company.ticker,now,lookbackDays);
+        const historical:Awaited<ReturnType<typeof historicalMarketData>>=reusable?cachedHistory:await scanHistory(company.ticker,now,lookbackDays);
         if(!reusable){
           // Stage 11 needs only recent bars. Keep the full split-event response
           // and its original coverage date, but avoid storing years of extra
           // daily rows on the constrained SQLite volume.
           const compactHistory=lookbackDays>550?historical.history.filter(bar=>Date.parse(bar.date)>=Date.parse(now)-550*86_400_000):historical.history;
-          const compact={...historical,history:compactHistory,splitReviewCoverageStart:historical.history[0]?.date,requestedLookbackDays:lookbackDays};
+          const compact={...historical,history:compactHistory,splitReviewCoverageStart:historical.splitReviewCoverageStart??historical.history[0]?.date,requestedLookbackDays:Math.max(lookbackDays,historical.requestedLookbackDays??0)};
           await database.prepare('INSERT OR REPLACE INTO raw_cache(key,source,retrieved_at,payload) VALUES(?,?,?,?)').bind(cacheKey,historical.source,historical.retrievedAt,await encodeHistoryCache(compact)).run();
         }
         const history = historical.history.filter((bar): bar is typeof bar & { close: number } => Number.isFinite(bar.close));
@@ -475,6 +533,9 @@ export async function processScanBatch(runId: string) {
       const failed=snapshot.dataIssues?.some((issue: string) => issue.startsWith('تعذّر تحميل تاريخ')) === true;
       return { snapshot, company, failed, retryable, cacheKey: failed ? undefined : cacheKey };
     })));
+    // Listings whose wave did not start stay queued for the next tick.
+    if(retrying)remaining.unshift(...jobs.slice(outcomes.length));
+    entries=entries.slice(0,outcomes.length);
     const historyFailed = outcomes.filter(outcome => outcome?.failed).length;
     for (const [index,outcome] of outcomes.entries()) {
       if(outcome.snapshot&&!outcome.skipped)writes.push(insertSnapshot(run.id,outcome.snapshot));
@@ -493,22 +554,21 @@ export async function processScanBatch(runId: string) {
     const totalFailed = retrying?Math.max(0,Number(run.failed||0)-(entries.length-historyFailed)):Number(run.failed||0)+historyFailed;
     if(done){
       await database.batch(writes);
-      const savedRows=(await database.prepare('SELECT symbol,payload FROM fundamental_snapshots WHERE run_id=?').bind(run.id).all()).results as any[];
+      const savedRows=(await database.prepare("SELECT symbol,json_extract(payload,'$.cik') AS cik FROM fundamental_snapshots WHERE run_id=?").bind(run.id).all()).results as any[];
       const historyUniverse:any[]=[];
       for(let page=0;page<Math.ceil(run.total/universePageSize(run));page++)historyUniverse.push(...await universePage(run.id,'history',page));
       const companyBySymbol = new Map<string, any>(historyUniverse.map((company:any)=>[company.ticker,company]));
       const researchByCik = new Map<number, { cik: number; ticker: string; tickers: string[] }>();
       let researchListingCount = 0;
       for (const row of savedRows) {
-        const snapshot = JSON.parse(row.payload);
+        const cik = Number(row.cik);
         const company = companyBySymbol.get(row.symbol);
-        const issuerLinkedListing = Number.isSafeInteger(Number(snapshot.cik)) && Number(snapshot.cik) > 0;
+        const issuerLinkedListing = Number.isSafeInteger(cik) && cik > 0;
         // Attempt issuer-level financial acquisition before market-data safety
         // screening. Missing quotes/capitalization and low liquidity should
         // block ranking, not silently suppress filing research.
         if (!issuerLinkedListing || !company) continue;
         researchListingCount++;
-        const cik = Number(snapshot.cik);
         const issuer: { cik: number; ticker: string; tickers: string[] } = researchByCik.get(cik) ?? { cik, ticker: company.ticker, tickers: [] };
         issuer.tickers.push(company.ticker);
         researchByCik.set(cik, issuer);
@@ -531,10 +591,12 @@ export async function processScanBatch(runId: string) {
   if (!isQuick && run.stage === 11) {
     const retrying = run.offset >= run.total;
     const queue = JSON.parse(run.retry_queue || '[]');
-    const jobs = retrying ? queue.slice(0, OPPORTUNITY_BATCH_SIZE) : companies.slice(run.offset, run.offset + OPPORTUNITY_BATCH_SIZE).map((company:any) => ({company,attempt:0}));
-    const remaining = retrying ? queue.slice(OPPORTUNITY_BATCH_SIZE) : queue;
+    const batchSize = secBulkEnabled() ? OPPORTUNITY_BULK_BATCH_SIZE : OPPORTUNITY_BATCH_SIZE, started = Date.now();
+    let jobs = retrying ? queue.slice(0, batchSize) : companies.slice(run.offset, run.offset + batchSize).map((company:any) => ({company,attempt:0}));
+    const remaining = retrying ? queue.slice(batchSize) : queue;
     const tickers: string[] = [...new Set<string>(jobs.flatMap((job:any)=>job.company.tickers ?? [job.company.ticker]))];
-    const rows = tickers.length ? (await database.prepare(`SELECT symbol,payload FROM fundamental_snapshots WHERE run_id=? AND symbol IN (${tickers.map(()=>'?').join(',')})`).bind(run.id,...tickers).all()).results as any[] : [];
+    const rows:any[] = [];
+    for(let index=0;index<tickers.length;index+=90){const part=tickers.slice(index,index+90);rows.push(...(await database.prepare(`SELECT symbol,payload FROM fundamental_snapshots WHERE run_id=? AND symbol IN (${part.map(()=>'?').join(',')})`).bind(run.id,...part).all()).results as any[]);}
     const bySymbol = new Map<string,any>(rows.map((row:any)=>[row.symbol,row]));
     const marketBySymbol=new Map<string,Awaited<ReturnType<typeof historicalMarketData>>>();
     for(const ticker of tickers){
@@ -545,7 +607,7 @@ export async function processScanBatch(runId: string) {
     const benchmarkRow=await latestScanHistory('SPY');
     if(benchmarkRow)benchmarkResearch=await cachedMarketHistory(benchmarkRow.payload);
     const outcomes:any[]=[];
-    for(let start=0;start<jobs.length;start+=OPPORTUNITY_PROVIDER_CONCURRENCY)outcomes.push(...await Promise.all(jobs.slice(start,start+OPPORTUNITY_PROVIDER_CONCURRENCY).map(async(job:any)=>{
+    for(let start=0;start<jobs.length&&(start===0||Date.now()-started<SEC_WAVE_BUDGET_MS);start+=OPPORTUNITY_PROVIDER_CONCURRENCY)outcomes.push(...await Promise.all(jobs.slice(start,start+OPPORTUNITY_PROVIDER_CONCURRENCY).map(async(job:any)=>{
       const issuerTickers=job.company.tickers ?? [job.company.ticker];
       const missing=issuerTickers.filter((ticker:string)=>!bySymbol.has(ticker));
       const snapshots=issuerTickers.map((ticker:string)=>bySymbol.get(ticker)).filter(Boolean).map((row:any)=>JSON.parse(row.payload));
@@ -553,6 +615,9 @@ export async function processScanBatch(runId: string) {
       try{return {job,snapshots,result:await enrichSnapshotsWithSecOpportunity(snapshots,{bySymbol:marketBySymbol,benchmark:benchmarkResearch})};}
       catch(error){return {job,snapshots,error:error instanceof Error?error.message:'SEC enrichment failed',retryable:true};}
     })));
+    // Issuers whose wave did not start wait for the next tick.
+    if(retrying)remaining.unshift(...jobs.slice(outcomes.length));
+    jobs=jobs.slice(0,outcomes.length);
     const writes:any[]=[];let requests=0,success=0,failed=0,terminalFailed=0;
     for(const outcome of outcomes){
       requests+=Number.isFinite(outcome.result?.requests)?Math.max(0,Number(outcome.result.requests)):1;
@@ -575,8 +640,11 @@ export async function processScanBatch(runId: string) {
     const offset=retrying?run.offset:run.offset+jobs.length;
     const done=offset>=run.total&&remaining.length===0;
     const totalFailed=Number(run.failed||0)+terminalFailed;
-    const nextError=done?(totalFailed?`تعذّر استكمال بعض بيانات SEC/المسح (${totalFailed})؛ راجع تغطية الشركات والمزودات.`:null):run.error;
-    writes.push(database.prepare('UPDATE strategy_runs SET offset=?,processed=?,stage=?,status=?,failed=?,sec_requests=COALESCE(sec_requests,0)+?,sec_success=COALESCE(sec_success,0)+?,sec_failed=COALESCE(sec_failed,0)+?,error=?,updated_at=?,lease_until=0,retry_queue=? WHERE id=?').bind(offset,offset,done?13:11,done?(totalFailed?'partial':'complete'):'running',totalFailed,requests,success,failed,nextError,new Date().toISOString(),JSON.stringify(remaining),run.id));
+    // A list whose quote provider stayed down must not replace a fresher one.
+    const heldBack=done?await finishedQuotesTooStale(run):null;
+    if(heldBack)await log(run.id,'quotes',`Scan not published: ${Math.round(heldBack.share*100)}% of ${heldBack.listings} common listings have a recent price.`);
+    const nextError=heldBack?'لم تُنشر نتائج هذا الفحص لأن أسعار معظم الأسهم قديمة ومصدر الأسعار متعطل؛ بقيت القائمة السابقة بتاريخها.':done?(totalFailed?`تعذّر استكمال بعض بيانات SEC/المسح (${totalFailed})؛ راجع تغطية الشركات والمزودات.`:null):run.error;
+    writes.push(database.prepare('UPDATE strategy_runs SET offset=?,processed=?,stage=?,status=?,failed=?,sec_requests=COALESCE(sec_requests,0)+?,sec_success=COALESCE(sec_success,0)+?,sec_failed=COALESCE(sec_failed,0)+?,error=?,updated_at=?,lease_until=0,retry_queue=? WHERE id=?').bind(offset,offset,done&&!heldBack?13:11,heldBack?'failed':done?(totalFailed?'partial':'complete'):'running',totalFailed,requests,success,failed,nextError,new Date().toISOString(),JSON.stringify(remaining),run.id));
     await database.batch(writes);
     run=await database.prepare('SELECT * FROM strategy_runs WHERE id=?').bind(run.id).first();
     return {run:publicRun(run),done};
@@ -620,6 +688,6 @@ async function failDirectoryCheckpoint(run:any,initialQueue:any[],error:unknown)
  const database=db();
  const attempt=Number(initialQueue[0]?.attempt||0)+1,message=error instanceof Error?error.message:'Directory checkpoint failed';
  await database.prepare('UPDATE strategy_runs SET status=?,error=?,retry_queue=?,lease_until=0,updated_at=? WHERE id=?').bind(attempt>=3?'failed':'running',message,attempt>=3?'[]':JSON.stringify([{stage:1,phase:'directory-ratings',attempt}]),new Date().toISOString(),run.id).run();
- if(attempt>=3)await database.prepare("UPDATE strategy_runs SET status='failed',error=?,lease_until=0 WHERE id=? AND status='running'").bind(message,`${run.id}:ratings-v3`).run();
+ if(attempt>=3)await database.prepare("UPDATE strategy_runs SET status='failed',error=?,lease_until=0 WHERE id=? AND status='running'").bind(message,directoryRatingId(run.id)).run();
  return {run:publicRun(await database.prepare('SELECT * FROM strategy_runs WHERE id=?').bind(run.id).first()),done:attempt>=3};
 }
