@@ -23,6 +23,9 @@ export function businessKindForSic(sic:number|null|undefined):BusinessKind {
  // Waste, sanitary and remediation services sit in SIC 495x but have ordinary
  // unregulated operating economics.
  if(sic!>=4900&&sic!<=4999)return sic!>=4950&&sic!<=4959?'operating':'utility';
+ // 6794 patent owners and lessors (licensors, franchisors) earn operating
+ // revenue from their rights, not from a balance sheet of financial assets.
+ if(sic===6794)return 'operating';
  if(sic!>=6000&&sic!<=6999)return 'financial';
  // Government and non-operating establishments have no applicable model.
  if(sic!>=9000)return 'unclassified';

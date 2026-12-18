@@ -73,7 +73,7 @@ test('every sector model rates a strong synthetic company well above a weak one 
 });
 
 test('sector classification follows the SEC SIC and keeps waste services in the operating model',()=>{
- assert.deepEqual([6022,6035,6331,6798,4911,4953,6199,6770,3571,9721,null].map(businessKindForSic),['bank','bank','insurer','reit','utility','operating','financial','shell','operating','unclassified','unclassified']);
+ assert.deepEqual([6022,6035,6331,6798,4911,4953,6199,6794,6770,3571,9721,null].map(businessKindForSic),['bank','bank','insurer','reit','utility','operating','financial','operating','shell','operating','unclassified','unclassified']);
 });
 
 test('every grading curve is monotonic and continuous, so a tiny change cannot flip a grade',()=>{

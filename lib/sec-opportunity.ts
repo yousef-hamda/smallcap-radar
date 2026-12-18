@@ -47,7 +47,7 @@ export function classifySecIssuerModel(payload: unknown, expectedCik: number): S
   const sicDescription = typeof record.sicDescription === 'string' ? record.sicDescription.trim() : '';
   if (cik !== expectedCik || !Number.isInteger(sic) || sic <= 0 || sic > 9999 || !sicDescription) return null;
   const specialized = (sic >= 4900 && sic <= 4999)
-    || (sic >= 6000 && sic <= 6999)
+    || (sic >= 6000 && sic <= 6999 && sic !== 6794)
     || (sic >= 9000 && sic <= 9999);
   return specialized
     ? { sic, sicDescription, reason: 'SEC SIC identifies a specialized or non-operating balance-sheet group; the generic operating-company solvency formula is withheld.' }
