@@ -13,7 +13,8 @@ import {parseOfficialDirectory,classifyListedSecurity} from '../../.test-build/d
 import {applyFinancingRisk} from '../../.test-build/financing-risk.mjs';
 import {OPPORTUNITY_SPEC} from '../../.test-build/opportunity-spec.mjs';
 import {scoreEarningsQualityPartial} from '../../.test-build/opportunity-scoring.mjs';
-import {opportunityWeightedScore, evaluateOpportunity,isOpportunityProvenanceValid} from '../../.test-build/opportunity-engine.mjs';
+import {evaluateOpportunity,isOpportunityProvenanceValid} from '../../.test-build/opportunity-engine.mjs';
+import {opportunityPointsTotal,opportunityFactorPoints,ratingArithmeticValid} from '../../.test-build/opportunity-spec.mjs';
 import {operatingCandidateSignals,operatingCandidateOrderSql} from '../../.test-build/opportunity-candidates.mjs';
 import {scoreFairValue,scoreFinancialStrength,scoreFinancialStrengthPartial,scoreCatalysts,scoreEarningsQuality,scoreDownsideRisk,scoreTechnicalTiming,scoreQualitativeFactor} from '../../.test-build/opportunity-scoring.mjs';
 import {scoreOpportunityDossier,evaluateOpportunityDossier,opportunityDossierFromSnapshot,currentOpportunityEvaluation} from '../../.test-build/opportunity-dossier.mjs';
@@ -30,7 +31,7 @@ const withReviewedShareRatio=ratio=>{
 const opportunityAsOf='2026-09-30T12:00:00.000Z';
 const opportunityProvenance={source:'Official source fixture',url:'https://example.test/filing',periodStart:'2026-01-01',periodEnd:'2026-06-30',availableAt:'2026-08-01T12:00:00.000Z',retrievedAt:'2026-09-30T11:00:00.000Z',currency:'USD',rightsStatus:'redistribution-permitted',confidence:'high'};
 const freshMarketEvidence={...opportunityProvenance,periodStart:'2026-09-02',periodEnd:'2026-09-29',availableAt:'2026-09-29T20:00:00.000Z'};
-const opportunitySnapshot={symbol:'SYNTH',name:'Synthetic Company',asOf:opportunityAsOf,securityType:'common',exchange:'Nasdaq',price:10,marketCap:3e9,medianDollarVolume20d:500000,provenance:{securityType:opportunityProvenance,exchange:opportunityProvenance,price:freshMarketEvidence,marketCap:freshMarketEvidence,medianDollarVolume20d:freshMarketEvidence}};
+const opportunitySnapshot={symbol:'SYNTH',name:'Synthetic Company',asOf:opportunityAsOf,securityType:'common',exchange:'Nasdaq',price:10,marketCap:3e9,medianDollarVolume20d:500000,provenance:{industryModel:{...opportunityProvenance,periodStart:undefined,source:'SEC EDGAR submissions · issuer SIC classification',tag:'SIC 3571: Electronic Computers'},securityType:opportunityProvenance,exchange:opportunityProvenance,price:freshMarketEvidence,marketCap:freshMarketEvidence,medianDollarVolume20d:freshMarketEvidence}};
 const opportunityEvidence=()=>Object.fromEntries(OPPORTUNITY_SPEC.factors.map(factor=>[factor.id,{score:10,rationale:`Sourced fixture for ${factor.id}`,sources:[opportunityProvenance],confidence:'high',calculation:{rubricId:`fixture-${factor.id}`,inputs:[{name:'sourced-fixture-input',value:1}]}}]));
 test('SEC provider requests send the configured reachable-contact User-Agent',async()=>{
  const originalFetch=globalThis.fetch,previous=process.env.SEC_USER_AGENT;let observed;
@@ -474,7 +475,8 @@ test('fair-value calculator plugs into the single evaluator with its full trace 
  const evidence=opportunityEvidence();evidence.valuation=scoreFairValue(fairValueInput());
  const result=evaluateOpportunity(opportunitySnapshot,evidence);
  const valuation=result.factors.find(factor=>factor.id==='valuation');
- assert.equal(valuation.score,9);assert.equal(valuation.points,22.5);assert.equal(valuation.calculation.rubricId,'fair-value-v3');assert.equal(result.state,'ranked');
+ // Replaced pinned behaviour (owner-approved coverage rule): 
+ assert.equal(valuation.score,9);assert.equal(valuation.effectiveWeight,31.25);assert.equal(valuation.points,28.13);assert.equal(valuation.calculation.rubricId,'fair-value-v3');assert.equal(result.state,'ranked');
 });
 function roundedSpread(a,b){return Math.round((Math.max(a,b)/Math.min(a,b)-1)*10000)/10000}
 test('fair-value rubric applies every documented margin-of-safety score band',()=>{
@@ -576,8 +578,10 @@ test('model input coverage reports actual observed component inputs separately f
  const snapshot={...opportunitySnapshot,revenueGrowth:.2,provenance:{...opportunitySnapshot.provenance,revenueGrowth:opportunityProvenance}};
  const result=evaluateOpportunity(snapshot),catalysts=result.factors.find(item=>item.id==='catalysts');
  assert.equal(result.algorithmicCoveragePct,100);assert.equal(result.coveragePct,0);
- assert.equal(catalysts.score,0);assert.equal(catalysts.modelInputCoveragePct,50);assert.equal(catalysts.coveragePct,0);
- assert.equal(result.modelInputCoveragePct,Math.round(result.factors.reduce((sum,item)=>sum+item.modelInputCoveragePct*item.weight/100,0)*100)/100);
+ // Replaced: growth is graded under competitive position; catalysts stay outside the score.
+ assert.equal(catalysts.score,0);assert.equal(catalysts.modelInputCoveragePct,0);assert.equal(catalysts.counted,false);assert.equal(catalysts.coveragePct,0);
+ assert.equal(typeof result.factors.find(item=>item.id==='competitivePosition').calculation.inputs.find(item=>item.name==='growth:grade').value,'number');
+ assert.equal(result.modelInputCoveragePct,result.dataCoveragePct);
 });
 test('catalyst rubric distinguishes a documented empty search from missing search and handles nonbinding and priced events conservatively',()=>{
  assert.equal(scoreCatalysts(catalystInput({events:[]})).score,1);
@@ -597,7 +601,9 @@ function earningsPeriod(end,start,revenue,{ni=4,op=5,cfo=6,capex=1,sbc=.5}={}){c
 function earningsInput(overrides={}){const annual=[earningsPeriod('2023-12-31','2023-01-01',100),earningsPeriod('2024-12-31','2024-01-01',120),earningsPeriod('2025-12-31','2025-01-01',144)];const ends=['2024-09-30','2024-12-31','2025-03-31','2025-06-30','2025-09-30','2025-12-31','2026-03-31','2026-06-30'];const quarterly=ends.map((end,index)=>{const start=new Date(Date.parse(`${end}T00:00:00Z`)-89*86400000).toISOString().slice(0,10);return earningsPeriod(end,start,index<4?40:45)});const review={score:10,rationale:'Reviewed the filed GAAP-to-non-GAAP bridge and tested recurring adjustments.',sources:[opportunityProvenance]};return {asOf:opportunityAsOf,annual,quarterly,gaapNonGaapBridgeReview:review,oneOffsReview:{...review,rationale:'Reviewed identified unusual items against three annual reports.'},...overrides}}
 test('earnings-quality rubric reconciles three years and eight quarters into sourced growth, conversion, persistence and SBC factors',()=>{
  const result=scoreEarningsQuality(earningsInput());assert.equal(result.score,9.2);assert.deepEqual(result.subScores,{growth:8,cashConversion:10,operatingPersistence:10,sbcBurden:8,accountingTransparency:10});assert.equal(result.calculation.rubricId,'earnings-quality-v1');assert.equal(result.sources.length,68);assert.equal(result.confidence,'medium');
- const evidence=opportunityEvidence();evidence.earningsQuality=result;assert.equal(evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='earningsQuality').score,9.2);
+ const evidence=opportunityEvidence();evidence.earningsQuality=result;
+ // Replaced: a calculator over the same SEC numbers confirms sourcing but the sector model grades every company.
+ const quality=evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='earningsQuality');assert.equal(quality.evidenced,true);assert.equal(quality.coveragePct,100);assert.equal(quality.calculation.rubricId,'earningsQuality-model-v6-sector');
 });
 test('earnings-quality rubric withholds incomplete, stale, future, misaligned and inconsistent reporting-period inputs',()=>{
  const input=earningsInput();assert.equal(scoreEarningsQuality({...input,quarterly:input.quarterly.slice(1)}).score,null);
@@ -643,7 +649,9 @@ test('downside-risk rubric withholds incomplete, unavailable, contradictory and 
 function technicalInput(overrides={}){const bizDays=(count,endDate)=>{const days=[];let date=new Date(`${endDate}T00:00:00Z`);while(days.length<count){const day=date.getUTCDay();if(day!==0&&day!==6)days.unshift(date.toISOString().slice(0,10));date.setUTCDate(date.getUTCDate()-1)}return days};const dates=bizDays(220,'2026-09-29');const daily=dates.map((date,index)=>({date,close:100*(1.001)**index,volume:100000,completed:true}));const benchmarkDaily=dates.map((date,index)=>({date,close:100*(1.0003)**index,volume:100000,completed:true}));const weekly=Array.from({length:32},(_,index)=>{const date=new Date(Date.UTC(2026,8,25-(31-index)*7)).toISOString().slice(0,10);return {date,close:100*(1.01)**index,volume:100000,completed:true}});const monthEnds=Array.from({length:12},(_,index)=>{const d=new Date(Date.UTC(2025,9+index,0));while(d.getUTCDay()===0||d.getUTCDay()===6)d.setUTCDate(d.getUTCDate()-1);return d.toISOString().slice(0,10)});const monthly=monthEnds.map((date,index)=>({date,close:100*(1.02)**index,volume:100000,completed:true}));const barSource=(source,periodEnd)=>({...source,periodEnd,availableAt:`${periodEnd}T21:00:00Z`});return {asOf:opportunityAsOf,splitAdjusted:true,daily,weekly,monthly,benchmarkDaily,source:barSource(opportunityProvenance,daily.at(-1).date),weeklySource:barSource({...opportunityProvenance,source:'Primary weekly bars'},weekly.at(-1).date),monthlySource:barSource({...opportunityProvenance,source:'Primary monthly bars'},monthly.at(-1).date),benchmarkSource:barSource({...opportunityProvenance,source:'Primary benchmark daily bars',url:'https://www.nasdaq.com/market-activity/indexes'},benchmarkDaily.at(-1).date),...overrides}}
 test('technical-timing rubric uses completed split-adjusted multi-timeframe bars and benchmark-aligned relative strength',()=>{
  const result=scoreTechnicalTiming(technicalInput());assert.ok(result.score>7);assert.equal(result.calculation.rubricId,'technical-timing-v3-flat-rsi-neutral');assert.equal(result.indicators.ma200, result.indicators.ma200);assert.ok(result.indicators.relativeStrength63d>0);
- const evidence=opportunityEvidence();evidence.technicalTiming=result;assert.equal(evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='technicalTiming').score,result.score);
+ const evidence=opportunityEvidence();evidence.technicalTiming=result;
+ // Replaced: same-input calculators no longer substitute their grade for the model grade.
+ const timing=evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='technicalTiming');assert.equal(timing.evidenced,true);assert.equal(timing.calculation.rubricId,'technicalTiming-model-v6-sector');
 });
 test('technical-timing rubric refuses partial bars, weekend points, unadjusted splits, thin history and unaligned benchmarks',()=>{
  const input=technicalInput();assert.equal(scoreTechnicalTiming({...input,splitAdjusted:false}).score,null);
@@ -769,13 +777,14 @@ test('qualitative review leaves factors unscored for missing dimensions, stale e
 });
 test('unified opportunity retains fixed denominator while unsupported reviewed catalyst grades earn zero',()=>{
  const evaluation=evaluateOpportunity(opportunitySnapshot,opportunityEvidence());
- assert.equal(evaluation.state,'ranked');assert.equal(evaluation.rankingEligible,true);assert.equal(evaluation.score,80);assert.equal(evaluation.coveragePct,80);assert.equal(evaluation.evidencedWeight,80);
+ // Replaced pinned behaviour (owner-approved coverage rule): an unqualified catalyst review leaves the denominator instead of scoring zero.
+ assert.equal(evaluation.state,'ranked');assert.equal(evaluation.rankingEligible,true);assert.equal(evaluation.score,100);assert.equal(evaluation.ratingStatus,'rated');assert.equal(evaluation.coveragePct,80);assert.equal(evaluation.evidencedWeight,80);assert.equal(evaluation.factors.find(factor=>factor.id==='catalysts').points,0);
  const materialOnly=Object.fromEntries(['valuation','catalysts','financialStrength','earningsQuality','downsideRisk'].map(id=>[id,opportunityEvidence()[id]]));
  const partial=evaluateOpportunity(opportunitySnapshot,materialOnly);
- assert.equal(partial.researchState,'needs-research');assert.equal(partial.coveragePct,62);assert.equal(partial.score,62);assert.equal(partial.confidence,'low');
+ assert.equal(partial.researchState,'needs-research');assert.equal(partial.coveragePct,62);assert.equal(partial.dataCoveragePct,77.5);assert.equal(partial.ratingStatus,'partial');assert.equal(partial.score,100);assert.equal(partial.confidence,'low');
  const partialValuation=opportunityEvidence();partialValuation.valuation.coveragePct=40;
  const quantified=evaluateOpportunity(opportunitySnapshot,partialValuation);
- assert.equal(quantified.factors.find(factor=>factor.id==='valuation').points,10);assert.equal(quantified.coveragePct,65);assert.equal(quantified.score,65);assert.equal(quantified.sourceEligible,false);assert.equal(quantified.factors.find(factor=>factor.id==='valuation').complete,false);
+ assert.equal(quantified.factors.find(factor=>factor.id==='valuation').score,10);assert.equal(quantified.factors.find(factor=>factor.id==='valuation').modelInputCoveragePct,40);assert.equal(quantified.coveragePct,65);assert.equal(quantified.dataCoveragePct,81.25);assert.equal(quantified.score,100);assert.equal(quantified.sourceEligible,false);assert.equal(quantified.factors.find(factor=>factor.id==='valuation').complete,false);
 });
 test('SEC operating research priorities use only issuer-linked dated facts and expose missing history',()=>{
  const annual=(year,revenue,income,cash,capex,rightsStatus='redistribution-permitted')=>{const end=`${year}-12-31`,source={source:'SEC Company Facts · annual fixture',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json',periodEnd:end,availableAt:`${Number(year)+1}-02-01T00:00:00Z`,retrievedAt:`${Number(year)+1}-02-02T00:00:00Z`,rightsStatus,confidence:'high'};const value=n=>({value:n,unit:'USD',source});return{start:`${year}-01-01`,end,metrics:{revenue:value(revenue),netIncome:value(income),operatingCashFlow:value(cash),capitalExpenditure:value(capex)}}};
@@ -868,7 +877,7 @@ test('source registry covers every factor and distinguishes public FINRA short i
 });
 test('old Core profitability/EV-S and Bounce drawdown/MA30W conditions do not gate the unified category',()=>{
  const result=evaluateOpportunity({...opportunitySnapshot,revenue:0,evSales:99,netIncome:-1,fcf:-1,return12m:0,low52w:9,ma30w:20,dilution:1},opportunityEvidence());
- assert.equal(result.state,'ranked');assert.equal(result.score,80);
+ assert.equal(result.state,'ranked');assert.equal(result.score,100);
 });
 test('conflicts hold affected evidence for review without fabricating points',()=>{
  const evidence=opportunityEvidence();evidence.valuation.conflicts=['SEC and company IR value disagree'];
@@ -893,7 +902,7 @@ test('dossier orchestrator runs every validated calculator and produces one repr
  assert.deepEqual(Object.keys(evidence).sort(),OPPORTUNITY_SPEC.factors.map(factor=>factor.id).sort());
  for(const factor of OPPORTUNITY_SPEC.factors){assert.ok(evidence[factor.id].calculation?.rubricId,`${factor.id} calculation trace`);assert.ok(evidence[factor.id].sources.length,`${factor.id} sourced evidence`)}
  const result=evaluateOpportunityDossier(opportunitySnapshot,dossier);
- assert.equal(result.state,'ranked');assert.equal(result.coveragePct,100);assert.equal(result.score,opportunityWeightedScore(result.factors));
+ assert.equal(result.state,'ranked');assert.equal(result.coveragePct,100);assert.equal(result.score,result.ratingStatus==='rated'||result.ratingStatus==='partial'?opportunityPointsTotal(result.factors):0);
  assert.deepEqual(result.factors.map(factor=>factor.weight),[25,20,15,12,10,10,5,3]);
 });
 test('stale scan-report scores are rebuilt from the saved dossier instead of dropping its evidence',()=>{
@@ -927,7 +936,8 @@ test('snapshot SEC earnings history contributes only the quantified earnings sub
  const snapshot={...opportunitySnapshot,opportunityResearch:{earnings:{providerStatus:'retrieved',coverage:{annualPeriodsFound:3,quarterlyPeriodsFound:8,selectedUnit:'USD'},annual:adapt(history.annual),quarterly:adapt(history.quarterly),missing:[],conflicts:[],limitations:[],readyForScoring:false}}};
  const dossier=opportunityDossierFromSnapshot(snapshot);assert.equal(dossier.earningsQualityPartial.annual.length,3);assert.equal(dossier.earningsQualityPartial.quarterly.length,8);assert.equal(dossier.earningsQualityPartial.gaapNonGaapBridgeReview,undefined);
  const result=evaluateOpportunityDossier(snapshot,dossier),factor=result.factors.find(item=>item.id==='earningsQuality');
- assert.ok(factor.score>0);assert.equal(factor.evidenced,true);assert.equal(factor.complete,false);assert.equal(factor.coveragePct,85);assert.equal(factor.points,Math.round(factor.score/10*12*1000)/1000);assert.equal(factor.sources.length,66);assert.match(factor.rationale,/GAAP\/non-GAAP and one-off reviews remain unscored/);assert.equal(result.researchState,'needs-research');
+ // Replaced: the SEC calculator marks the factor as source-reviewed (85%) while the sector model supplies the grade.
+ assert.equal(factor.evidenced,true);assert.equal(factor.complete,false);assert.equal(factor.coveragePct,85);assert.equal(factor.calculation.rubricId,'earningsQuality-model-v6-sector');assert.equal(result.researchState,'needs-research');
 });
 test('unresolved SEC concept conflicts withhold provisional earnings points and operating priority signals',()=>{
  const history=earningsInput();
@@ -964,7 +974,7 @@ test('SEC financial-strength adapter derives only aligned debt, maturity, intere
  const partialScore=scoreFinancialStrengthPartial(partialAssessment);assert.equal(partialScore.coveragePct,70);assert.ok(partialScore.score>0);assert.match(partialScore.rationale,/70%.*unavailable dimensions remain uncovered/);
  const partialSnapshot={...opportunitySnapshot,opportunityResearch:{financialStrength:{providerStatus:'retrieved',industryModel:'industrial-operating-company',metrics:{...partialAssessment},missing:['interest is missing'],conflicts:[],limitations:[],readyForScoring:false}}};
  const partialEvaluation=evaluateOpportunityDossier(partialSnapshot,opportunityDossierFromSnapshot(partialSnapshot)),partialFactor=partialEvaluation.factors.find(item=>item.id==='financialStrength');
- assert.equal(partialFactor.coveragePct,70);assert.ok(partialFactor.points>0);assert.equal(partialFactor.complete,false);assert.equal(partialEvaluation.sourceEligible,false);
+ assert.equal(partialFactor.coveragePct,70);assert.equal(partialFactor.calculation.rubricId,'financialStrength-model-v6-sector');assert.equal(partialFactor.complete,false);assert.equal(partialEvaluation.sourceEligible,false);
  const incomplete=structuredClone(payload);delete incomplete.facts['us-gaap'].LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo;
  const missingMaturity=buildSecFinancialStrengthInputs(cik,incomplete,asOf,'2026-09-30T11:00:00.000Z',earnings,'industrial-operating-company');
  assert.equal(missingMaturity.assessment,undefined);assert.match(missingMaturity.missing.join(' '),/year-two debt maturities/);
@@ -1278,8 +1288,9 @@ test('complete rating covers all listing types and every subset of the eight fac
    const result=evaluateOpportunity(snapshot,evidence);
    assert.equal(result.state,'ranked');assert.equal(result.rankingEligible,true);assert.equal(result.algorithmicCoveragePct,100);
    assert.equal(result.factors.length,8);assert.ok(result.evaluationHash);
-   for(const factor of result.factors){assert.ok(Number.isFinite(factor.score)&&factor.score>=0&&factor.score<=10);assert.equal(factor.points,Math.round(factor.score*100)*factor.weight/1000);assert.ok(factor.calculation.inputs.length>0);}
-   assert.equal(result.score,opportunityWeightedScore(result.factors));
+   for(const factor of result.factors){assert.ok(Number.isFinite(factor.score)&&factor.score>=0&&factor.score<=10);assert.ok(factor.calculation.inputs.length>0);}
+   assert.equal(ratingArithmeticValid(result),true);if(!['common','adr','unknown'].includes(securityType))assert.equal(result.ratingStatus,'not-rated');
+   assert.equal(result.score,result.ratingStatus==='rated'||result.ratingStatus==='partial'?opportunityPointsTotal(result.factors):0);
    assert.deepEqual(result,evaluateOpportunity(structuredClone(snapshot),structuredClone(evidence)));
   }
  }
@@ -1295,7 +1306,8 @@ test('empty snapshots and timestamp mismatches retain eight traced zero grades a
 test('partial review grade is reduced once and its displayed grade exactly determines fixed-weight points',()=>{
  const evidence=opportunityEvidence();evidence.valuation.score=8;evidence.valuation.coveragePct=40;
  const result=evaluateOpportunity(opportunitySnapshot,evidence),factor=result.factors.find(factor=>factor.id==='valuation');
- assert.equal(factor.score,3.2);assert.equal(factor.points,8);assert.equal(result.state,'ranked');assert.equal(result.sourceEligible,false);
+ // Replaced pinned behaviour (owner-approved coverage rule): a 40% review keeps its own grade and counts as 40% observed.
+ assert.equal(factor.score,8);assert.equal(factor.modelInputCoveragePct,40);assert.equal(factor.points,opportunityFactorPoints(8,factor.effectiveWeight));assert.equal(result.state,'ranked');assert.equal(result.sourceEligible,false);
 });
 
 test('missing qualitative review dimensions do not suppress observable business and alignment model grades',()=>{
@@ -1317,29 +1329,33 @@ test('weighted rating rounds exact half cents upward using integer arithmetic',(
  factors[0].score=2.006; // incoming calculator grades are normalized by evaluator
  const evidence=opportunityEvidence();evidence.valuation.score=2.01;for(const factor of OPPORTUNITY_SPEC.factors.slice(1))evidence[factor.id].score=0;
  const result=evaluateOpportunity(opportunitySnapshot,evidence);
- assert.equal(result.score,5.03);assert.equal(result.factors[0].points,5.025);
- for(let hundredths=0;hundredths<=1000;hundredths++){
-  factors[0].score=hundredths/100;
-  assert.equal(opportunityWeightedScore(factors),Math.round(hundredths*25/10)/100);
- }
+ // Replaced: valuation now carries 31.25% of the score (catalysts left the denominator).
+ assert.equal(result.factors[0].score,2.01);assert.equal(result.factors[0].effectiveWeight,31.25);assert.equal(result.score,6.28);
+ for(let hundredths=0;hundredths<=1000;hundredths++)assert.equal(opportunityFactorPoints(hundredths/100,25),Math.round(hundredths*25/10)/100);
+ assert.equal(opportunityFactorPoints(.01,5),.01);assert.equal(opportunityFactorPoints(.03,5),.02,'exact half hundredths round upward');
 });
 
 test('valuation uses fresh market availability with fiscal-period ratio provenance and derives supported FCF yield',()=>{
  const asOf='2026-10-03T12:00:00Z',financial={...opportunityProvenance,periodEnd:'2026-06-30',availableAt:'2026-10-02T20:00:00Z',retrievedAt:asOf};
  const quote={...financial,periodEnd:'2026-10-02'};
- const snapshot={...opportunitySnapshot,asOf,ps:2,price:10,fcf:10,revenue:100,provenance:{...opportunitySnapshot.provenance,ps:financial,price:quote,fcf:financial,revenue:financial}};
+ // Replaced: a missing intrinsic value is now missing (15% coverage from the FCF yield alone), not a zero on 60% of the factor.
+ const annualFlow={...financial,periodStart:'2025-07-01'};
+ const snapshot={...opportunitySnapshot,asOf,price:10,fcf:1.5e8,revenue:1e9,provenance:{...opportunitySnapshot.provenance,price:quote,marketCap:quote,fcf:annualFlow,revenue:annualFlow}};
  const evaluation=evaluateOpportunityDossier(snapshot,opportunityDossierFromSnapshot(snapshot)),factor=evaluation.factors.find(item=>item.id==='valuation');
- assert.ok(factor.score>0&&factor.score<=4,'relative inputs cannot earn the missing 60% intrinsic-value component');assert.ok(factor.points>0&&factor.points<=10);assert.ok(factor.calculation.inputs.some(input=>input.name.includes('fcf-yield-from-margin')));
+ assert.equal(factor.modelInputCoveragePct,15);assert.equal(factor.score,5);assert.match(String(factor.calculation.inputs.find(input=>input.name==='intrinsic-value-sensitivity:grade').value),/^missing:/);
  const stale={...snapshot,provenance:{...snapshot.provenance,price:{...quote,periodEnd:'2026-09-01'}}};
- assert.equal(evaluateOpportunityDossier(stale,opportunityDossierFromSnapshot(stale)).factors.find(item=>item.id==='valuation').score,0);
+ const held=evaluateOpportunityDossier(stale,opportunityDossierFromSnapshot(stale)).factors.find(item=>item.id==='valuation');assert.equal(held.score,0);assert.equal(held.modelInputCoveragePct,0);
 });
 test('growth model derives comparable observed revenue growth with source values and blocks source conflicts',()=>{
  const asOf='2026-10-03T12:00:00Z';
  const period=(end,value)=>{const start=end.slice(0,4)+'-01-01';return {start,end,metrics:{revenue:{value,unit:'USD',source:{...opportunityProvenance,periodStart:start,periodEnd:end,availableAt:'2026-08-01T00:00:00Z',retrievedAt:asOf}}}};};
  const snapshot={symbol:'GROWTH',securityType:'common',name:'Observed growth fixture',asOf,provenance:{},opportunityResearch:{earnings:{annual:[period('2024-12-31',100),period('2025-12-31',140)],quarterly:[],conflicts:[]}}};
- const result=evaluateOpportunity(snapshot),factor=result.factors.find(item=>item.id==='catalysts');assert.equal(factor.score,0);assert.equal(factor.modelInputCoveragePct,50);assert.equal(factor.calculation.inputs.find(input=>input.name==='derived-observed-revenue-growth').value,140/100-1);
- const conflicted={...snapshot,opportunityResearch:{earnings:{...snapshot.opportunityResearch.earnings,conflicts:['revenue concepts disagree']}}};assert.equal(evaluateOpportunity(conflicted).factors.find(item=>item.id==='catalysts').score,0);
- const mixed={...snapshot,opportunityResearch:{earnings:{...snapshot.opportunityResearch.earnings,annual:[period('2024-12-31',100),{metrics:{revenue:{...period('2025-12-31',140).metrics.revenue,unit:'EUR'}}}]}}};assert.equal(evaluateOpportunity(mixed).factors.find(item=>item.id==='catalysts').score,0);
+ // Replaced: growth moved from catalyst coverage to the competitive-position growth component.
+ const classified=x=>({...x,provenance:{industryModel:opportunitySnapshot.provenance.industryModel}});
+ const growth=x=>evaluateOpportunity(classified(x)).factors.find(item=>item.id==='competitivePosition').calculation.inputs;
+ assert(Math.abs(growth(snapshot).find(input=>input.name==='growth:value').value-(140/100-1))<1e-12);assert.equal(evaluateOpportunity(classified(snapshot)).factors.find(item=>item.id==='catalysts').score,0);
+ const conflicted={...snapshot,opportunityResearch:{earnings:{...snapshot.opportunityResearch.earnings,conflicts:['revenue concepts disagree']}}};assert.match(String(growth(conflicted).find(input=>input.name==='growth:grade').value),/^missing:/);
+ const mixed={...snapshot,opportunityResearch:{earnings:{...snapshot.opportunityResearch.earnings,annual:[period('2024-12-31',100),{metrics:{revenue:{...period('2025-12-31',140).metrics.revenue,unit:'EUR'}}}]}}};assert.match(String(growth(mixed).find(input=>input.name==='growth:grade').value),/^missing:/);
 });
 
 test('financing risk rejects incompatible periods and replaces unsupported legacy clean results',()=>{

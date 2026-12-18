@@ -13,13 +13,20 @@ export const SEC_CONCEPT_ALLOWLIST={
   'RemainingPerformanceObligation','RevenueRemainingPerformanceObligation','ShareBasedCompensation','AllocatedShareBasedCompensationExpense',
   // Banks and insurers
   'Deposits','InterestAndDividendIncomeOperating','InterestIncomeExpenseNet','NoninterestIncome','NoninterestExpense','PremiumsEarnedNet','PolicyholderBenefitsAndClaimsIncurredNet','BenefitsLossesAndExpenses','AllowanceForLoanAndLeaseLosses',
+  // Sector rating models (lib/sec-opportunity.ts buildSecModelFacts)
+  'ProfitLossAttributableToOwnersOfParent','ProfitLossBeforeTax','CostsAndExpenses','RegulatedAndUnregulatedOperatingRevenue','ElectricUtilityRevenue',
+  'GainLossOnDispositionOfRealEstateDiscontinuedOperations','GainLossOnDispositionOfAssets1','GainLossOnDispositionOfAssets','PaymentsOfOrdinaryDividends',
+  'FinancingReceivableCreditLossExpenseReversal','FinancingReceivableExcludingAccruedInterestCreditLossExpenseReversal','CreditLossExpenseReversal',
+  'FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss','FinancingReceivableAfterAllowanceForCreditLoss','FinancingReceivableExcludingAccruedInterestBeforeAllowanceForCreditLoss','NotesReceivableNet','LoansAndAdvancesToCustomers','DepositsFromCustomers',
+  'PaymentsToAcquireOilAndGasPropertyAndEquipment','PaymentsToExploreAndDevelopOilAndGasProperties','PaymentsToAcquireOtherPropertyPlantAndEquipment','PaymentsForCapitalImprovements',
+  'NoncontrollingInterests','RedeemableNoncontrollingInterestEquityCarryingAmount','PreferredStockValue','PreferredStockValueOutstanding','DebtSecuritiesAvailableForSaleCurrent','HeldToMaturitySecuritiesCurrent',
   // Cash flow
   'CashFlowsFromUsedInOperatingActivities','NetCashFlowsFromUsedInOperatingActivities','ProceedsFromIssuanceOfCommonStock','PaymentsForRepurchaseOfCommonStock',
   // Shares
   'CommonStockSharesOutstanding','CommonStockSharesIssued','EntityCommonStockSharesOutstanding','EntityPublicFloat','NumberOfSharesOutstanding','NumberOfSharesIssued','AdjustedWeightedAverageShares','WeightedAverageShares','BasicEarningsLossPerShare','DilutedEarningsLossPerShare',
  ]),
  patterns:[
-  /^LongTermDebt/,/^LongTermNotes/,/^LoansAndLeasesReceivable/,/^FinancingReceivable.*Net/,/^ProvisionFor(?:Loan|Lease|Credit|Other)/,/^InterestExpense/,/^Interest(?:AndDividend|AndFee)Income/,
+  /^LongTermDebt/,/^LongTermNotes/,/^LoansAndLeasesReceivable/,/^FinancingReceivable.*Net/,/^ProvisionFor(?:Loan|Lease|Credit|Other)/,/^CryptoAssetFairValue/,/^InterestExpense/,/^Interest(?:AndDividend|AndFee)Income/,
   /^RevenueFromContractWithCustomer/,/^SalesRevenue/,/^CostOfGoodsAndServicesSold/,/^NetCashProvidedByUsedIn/,/^PaymentsToAcquirePropertyPlantAndEquipment/,/^PaymentsToAcquireProductiveAssets$/,/^PurchaseOfPropertyPlantAndEquipment/,/^PaymentsOfDividends/,/^DividendsPaid/,
   /^Depreciation/,/^AmortizationOfIntangibleAssets$/,/^RealEstate/,/^GainLossOnSale/,/^GainsLossesOnSalesOfInvestmentRealEstate/,/^ImpairmentOfRealEstate/,/^MarketableSecurities/,/^AvailableForSaleSecurities(?:DebtSecurities)?(?:Current)?$/,
   /^WeightedAverageNumberOf.*Shares/,/^EarningsPerShare/,/^IncomeLossFromContinuingOperations/,/^ExpenseFrom(?:Equitysettled)?Sharebased/i,/^ShareBasedCompensationArrangementByShareBasedPaymentAwardEquityInstrumentsOtherThanOptionsTotalCompensation/,

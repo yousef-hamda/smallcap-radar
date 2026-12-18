@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {evaluateOpportunity, isCurrentOpportunityEvaluation, isOpportunityProvenanceValid, opportunityWeightedScore} from '../../.test-build/opportunity-engine.mjs';
+import {evaluateOpportunity, isCurrentOpportunityEvaluation, isOpportunityProvenanceValid} from '../../.test-build/opportunity-engine.mjs';
+import {opportunityPointsTotal} from '../../.test-build/opportunity-spec.mjs';
 import {proxyOpportunityEvidence} from '../../.test-build/opportunity-proxies.mjs';
 import {currentOpportunityEvaluation} from '../../.test-build/opportunity-dossier.mjs';
 
@@ -48,7 +49,7 @@ test('ticker and issuer labels do not determine factor grades or their fixed wei
  const first=evaluateOpportunity(snapshot(),{valuation:reviewed()}),second=evaluateOpportunity({...snapshot(),symbol:'ZZZZ',name:'Another label'}, {valuation:reviewed()});
  assert.deepEqual(first.factors.map(f=>[f.id,f.score,f.weight,f.points]),second.factors.map(f=>[f.id,f.score,f.weight,f.points]));
  assert.deepEqual(first.factors.map(f=>f.weight),[25,20,15,12,10,10,5,3]);
- assert.equal(first.score,opportunityWeightedScore(first.factors));
+ assert.equal(first.score,first.ratingStatus==='rated'||first.ratingStatus==='partial'?opportunityPointsTotal(first.factors):0);
 });
 
 test('same-cutoff source changes invalidate saved evaluation reuse and explicit dossiers are reassessed',()=>{

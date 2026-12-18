@@ -1,4 +1,4 @@
-import {replayOpportunityEvaluation} from '../../.test-build/opportunity-dossier.mjs';
+import {evaluateOpportunityDossier,opportunityDossierFromSnapshot} from '../../.test-build/opportunity-dossier.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {sqlite,env as runtimeEnv} from './env.mjs';
@@ -13,7 +13,6 @@ import {reconcile} from '../../.test-build/reconcile.mjs';
 import {setHistoryResult,setOpportunityResearchResult,setUniverse,setBulkQuoteTransform,universeCalls,setIntradayResult,opportunityCalls,resetOpportunityCalls,historyRequests,setObservedCompanyDescription,HistoricalSessionsUnavailableError} from './providers.mjs';
 import {evaluateStrategy} from '../../.test-build/engine.mjs';
 import {proxyOpportunityEvidence} from '../../.test-build/opportunity-proxies.mjs';
-import {replayOpportunityFactor} from '../../research/opportunity-grade-replay.mjs';
 import {opportunitySpecHash} from '../../.test-build/opportunity-spec.mjs';
 import {fixtures} from '../../.test-build/fixtures.mjs';
 import {ensureSchema,db,currentHash,readState,insertSnapshot,invalidateStateCache,readResearchConflictCount,migrateCompatibleAcquisitionRuns,publishResearchFitRankProjectionBatch,publishRunAggregatesBatch,advanceRunEvaluationsBatch} from '../../.test-build/storage.mjs';
@@ -40,7 +39,9 @@ import {fetchBulkFundamentals} from '../../.test-build/bulk.mjs';
 import {importSchema} from '../../.test-build/validation.mjs';
 import {apiJson} from '../../.test-build/client-json.mjs';
 import {calculatePortfolio,buildPerformanceSeries,validateLedger} from '../../.test-build/portfolio.mjs';
-import {peerContext,peerObservation,uniqueIssuerPeers} from '../../.test-build/opportunity-peers.mjs';
+import {peerContext,uniqueIssuerPeers} from '../../.test-build/opportunity-peers.mjs';
+import {industryObservation} from '../../.test-build/opportunity-metrics.mjs';
+import {buildIndustryContext,buildIndustryDistributions} from '../../.test-build/industry-grades.mjs';
 import {GET as portfolioGET,POST as portfolioPOST,PUT as portfolioPUT,DELETE as portfolioDELETE} from '../../.test-build/portfolio-api.mjs';
 import {GET as portfolioHistoryGET} from '../../.test-build/portfolio-history-api.mjs';
 import {GET as portfolioLogoGET} from '../../.test-build/portfolio-logo-api.mjs';
@@ -67,17 +68,24 @@ test('public snapshot import fails closed unless an operator publication secret 
  try{const response=await POST(new Request('https://radar.test/api/radar',{method:'POST',headers:{origin:'https://radar.test','content-type':'application/json'},body:JSON.stringify({action:'import',records:[base]})}));assert.equal(response.status,403);}
  finally{if(previous===undefined)delete runtimeEnv.RANK_IMPORT_SECRET;else runtimeEnv.RANK_IMPORT_SECRET=previous;}
 });
+// Changed (sector rating models): the proxies are now the sector model's
+// component grades (rubric v6), a listing needs an SEC industry to have a
+// model, and insider purchases are no longer a scored input. The safety
+// assertions are kept: bounded grades, no claim of full coverage, no timing
+// points from unknown or unadjusted history, and no points from an insider
+// purchase without context.
 test('qualitative opportunity proxies produce auditable bounded grades without claiming full coverage',()=>{
- const now='2200-01-01T00:00:00.000Z';
- const snapshot={...base,asOf:now,evSales:2,revenueGrowth:0.2,grossMargin:0.4,operatingMarginTrend:0.03,cash:100,debt:50,dilution:0.02,price:12,low52w:8,high52w:16,ma30w:10,return12m:0.15,nextEarnings:'2200-02-01',provenance:Object.fromEntries(['evSales','revenueGrowth','grossMargin','operatingMarginTrend','cash','debt','dilution','price','low52w','high52w','ma30w','return12m'].map(key=>[key,{source:'SEC EDGAR Company Facts',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000000.json',periodEnd:now.slice(0,10),availableAt:now,retrievedAt:now,rightsStatus:'public-domain',confidence:'high'}]))};
+ const now='2200-01-01T00:00:00.000Z',sec={source:'SEC EDGAR Company Facts',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000000.json',periodEnd:now.slice(0,10),availableAt:now,retrievedAt:now,rightsStatus:'public-domain',confidence:'high'};
+ const snapshot={...base,asOf:now,evSales:2,revenueGrowth:0.2,grossMargin:0.4,operatingMarginTrend:0.03,cash:100,debt:50,dilution:0.02,price:12,low52w:8,high52w:16,ma30w:10,return12m:0.15,nextEarnings:'2200-02-01',provenance:{...Object.fromEntries(['evSales','revenueGrowth','grossMargin','operatingMarginTrend','cash','debt','dilution','price','low52w','high52w','ma30w','return12m'].map(key=>[key,sec])),industryModel:{...sec,source:'SEC EDGAR submissions · issuer SIC classification',tag:'SIC 3571: Electronic Computers'}}};
  const evidence=proxyOpportunityEvidence(snapshot);
- for(const id of ['valuation','competitivePosition','downsideRisk','technicalTiming']){assert(evidence[id]);assert(Number(evidence[id].score)>=0&&Number(evidence[id].score)<=10);assert(evidence[id].calculation?.rubricId===`${id}-model-v5-opportunity`);}
- assert.equal(evidence.valuation.coveragePct,25);assert.equal(evidence.valuation.confidence,'low');
+ for(const id of ['valuation','competitivePosition','downsideRisk','technicalTiming']){assert(evidence[id]);assert(Number(evidence[id].score)>=0&&Number(evidence[id].score)<=10);assert(evidence[id].calculation?.rubricId===`${id}-model-v6-sector`);}
+ assert.ok(evidence.valuation.coveragePct<100);assert.equal(evidence.valuation.confidence,'low');
  assert.equal(evidence.technicalTiming.score,0,'unknown or unadjusted market history cannot earn proxy timing points');
  const adjusted={...snapshot,provenance:{...snapshot.provenance}};for(const key of ['low52w','high52w','ma30w','return12m'])adjusted.provenance[key]={...adjusted.provenance[key],source:'Yahoo Finance chart API · split-adjusted daily history and split events'};
  assert.ok(proxyOpportunityEvidence(adjusted).technicalTiming.score>0,'verified split-adjusted Yahoo history may supply bounded proxy timing points');
  const insider={...snapshot,insiderBuyValue:1,provenance:{...snapshot.provenance,insiderBuyValue:{source:'SEC ownership filing',url:'https://www.sec.gov/Archives/edgar/data/1/000000000126000001/ownership.xml',periodEnd:now.slice(0,10),availableAt:now,retrievedAt:now,rightsStatus:'public-domain'}}};
- const insiderModel=proxyOpportunityEvidence(insider).management;assert.equal(insiderModel.score,0);assert.equal(insiderModel.calculation.inputs.find(item=>item.name==='insider-purchase-materiality:grade').value,'missing-zero');assert.match(insiderModel.rationale,/without ownership or compensation context/);
+ const insiderModel=proxyOpportunityEvidence(insider).management,withoutInsider=proxyOpportunityEvidence(snapshot).management;
+ assert.equal(insiderModel.score,withoutInsider.score,'an insider purchase without ownership or compensation context earns nothing');assert.ok(!insiderModel.calculation.inputs.some(item=>item.name.startsWith('insider')));
 });
 test('an empty database is not mislabeled as a stale snapshot',async()=>{const state=await readState({strategy:'opportunity'});assert.equal(state.dataRun,null);assert.equal(state.summary.stale,false);});
 test('schema initialization tolerates another isolate winning a conditional column migration',async()=>{
@@ -531,7 +539,10 @@ test('historical scan report counts the same saved rubric states it displays',as
  await finishEvaluation('report-retired');
  const response=await reportGET(new Request('https://radar.test/api/scan-report?runId=report-retired&strategy=opportunity'));
  assert.equal(response.status,200);const report=await response.json();
- assert.deepEqual(report.counts,{total:2,passed:2,failed:0,unknown:0,withEvidence:0,stale:true,ratings:{rated:2,partial:0,insufficient:0,'not-rated':0}});
+ // Changed (sector rating models): a fixture row without an SEC industry and
+ // aligned SEC facts has under 60% of its obtainable inputs, so it is counted
+ // as insufficient instead of rated. Counts still add up to the total.
+ assert.deepEqual(report.counts,{total:2,passed:2,failed:0,unknown:0,withEvidence:0,stale:true,ratings:{rated:0,partial:0,insufficient:2,'not-rated':0}});
  assert.deepEqual(report.rows.map(row=>row.evaluation.state),['ranked','ranked']);
  assert.equal(report.blockers.find(blocker=>blocker.id==='sec-concept-conflict')?.count,1);
  await db().prepare("DELETE FROM fundamental_snapshots WHERE run_id='report-retired'").run();
@@ -1072,7 +1083,11 @@ test('all listings retain canonical saved grades, full-universe ranks, reports a
   assert.equal(page.summary.opportunityRanked,260);assert.equal(page.summary.opportunityNeedsResearch,0);assert.equal(page.summary.opportunityExcluded,0);
   page.snapshots.forEach((snapshot,index)=>{const evaluation=page.storedEvaluations[index].opportunity;assert.equal(evaluation.score,0);assert.equal(evaluation.factors.filter(factor=>typeof factor.score==='number').length,8);assert.equal(page.rankPositions[index],offset+index+1);symbols.push(snapshot.symbol);evaluations.set(snapshot.symbol,evaluation);});
  }
- assert.equal(new Set(symbols).size,260);assert.deepEqual(symbols,[...symbols].sort());
+ // Changed (rating status contract): the full-universe order is compareRatings,
+ // so with equal zero scores rows are grouped by standing (insufficient before
+ // not-rated) and then by symbol; every listing still has exactly one rank.
+ const tier={rated:0,partial:1,insufficient:2,'not-rated':3};
+ assert.equal(new Set(symbols).size,260);assert.deepEqual(symbols,[...symbols].sort((a,b)=>tier[evaluations.get(a).ratingStatus]-tier[evaluations.get(b).ratingStatus]||(a<b?-1:a>b?1:0)));
  for(const symbol of symbols){const response=await companyGET(new Request(`https://radar.test/api/company?symbol=${symbol}`));assert.equal(response.status,200);const company=await response.json();assert.deepEqual(company.evaluation,evaluations.get(symbol));assert.equal(company.ranking.position,symbols.indexOf(symbol)+1);}
  for(let offset=0;offset<260;offset+=25){const response=await reportGET(new Request(`https://radar.test/api/scan-report?runId=${id}&offset=${offset}`));assert.equal(response.status,200);const report=await response.json();assert.equal(report.counts.passed,260);report.rows.forEach((row,index)=>{assert.equal(row.rank,offset+index+1);assert.deepEqual(row.evaluation,evaluations.get(row.symbol));});}
  // Repair a current-version row with a null factor, and rebuild stable ranks.
@@ -1410,11 +1425,13 @@ test('evaluation repair resumes bounded phases, keeps the prior rank release, an
  const firstSnapshot=JSON.parse((await db().prepare('SELECT payload FROM fundamental_snapshots WHERE run_id=? ORDER BY symbol LIMIT 1').bind(id).first()).payload);firstSnapshot.price=firstSnapshot.price===null?1:firstSnapshot.price+1;
  await db().prepare('UPDATE fundamental_snapshots SET payload=? WHERE run_id=? AND symbol=?').bind(JSON.stringify(firstSnapshot),id,symbols[0]).run();
  result=await advanceRunEvaluationsBatch(id,8);assert.notEqual((await db().prepare('SELECT generation FROM opportunity_evaluation_jobs WHERE run_id=?').bind(id).first()).generation,oldGeneration,'a source revision change restarts staged peer/count/evaluation work');
- let peerBindCount=0,ticks=0;const originalPrepare=runtimeEnv.DB.prepare;
- runtimeEnv.DB.prepare=sql=>{const statement=originalPrepare(sql);if(String(sql).includes("FROM json_each(?)")){const bind=statement.bind.bind(statement);statement.bind=(...values)=>{peerBindCount=values.length;return bind(...values);};}return statement;};
+ // Changed (industry distributions): the gross-margin json_each peer lookup
+ // is gone; the bind limit is now checked on every statement of the repair.
+ let maxBinds=0,ticks=0;const originalPrepare=runtimeEnv.DB.prepare;
+ runtimeEnv.DB.prepare=sql=>{const statement=originalPrepare(sql);const bind=statement.bind.bind(statement);statement.bind=(...values)=>{maxBinds=Math.max(maxBinds,values.length);return bind(...values);};return statement;};
  try{while(!result.done&&ticks++<40){result=await advanceRunEvaluationsBatch(id,8);assert.notEqual(result.phase,'restart');}}finally{runtimeEnv.DB.prepare=originalPrepare;}
- assert.equal(peerBindCount,3,'the peer lookup uses one JSON target bind plus run and generation, staying below D1’s 100-bind limit');
- assert.equal(result.done,true);assert(ticks>3,'peers, canonical, listing counts, evaluation and publication resume on separate bounded calls');
+ assert.ok(maxBinds>0&&maxBinds<100,`every repair statement stays below D1’s 100-bind limit (max ${maxBinds})`);
+ assert.equal(result.done,true);assert(ticks>3,'peers, canonical, distributions, listing counts, evaluation and publication resume on separate bounded calls');
  const ranks=(await db().prepare('SELECT r.symbol,r.rank_position,r.score FROM opportunity_rankings r WHERE r.run_id=? ORDER BY r.rank_position').bind(id).all()).results;
  assert.deepEqual(ranks.map(row=>row.symbol),[...symbols].sort(),'equal scores use the existing binary symbol tie-break');
  assert.deepEqual(ranks.map(row=>row.rank_position),symbols.map((_,index)=>index+1));
@@ -1424,7 +1441,8 @@ test('evaluation repair resumes bounded phases, keeps the prior rank release, an
  const stored=(await db().prepare('SELECT symbol,evaluation FROM fundamental_snapshots WHERE run_id=? ORDER BY symbol').bind(id).all()).results;
  assert(stored.every(row=>JSON.parse(row.evaluation).opportunity?.evaluationHash),'every published rank has a current evaluation');
  const savedSnapshots=(await db().prepare('SELECT payload FROM fundamental_snapshots WHERE run_id=?').bind(id).all()).results.map(row=>JSON.parse(row.payload));
- assert(savedSnapshots.every(snapshot=>JSON.stringify(snapshot.peerContext)===JSON.stringify(peerContext(snapshot,[]))),'persisted peer contexts exactly match the canonical empty-universe calculation for these ineligible issuers');
+ // Changed: issuers without an SEC industry and facts get no industry position.
+ assert(savedSnapshots.every(snapshot=>snapshot.industryContext===undefined),'ineligible issuers are never given an industry position');
  await db().prepare('DELETE FROM fundamental_snapshots WHERE run_id=?').bind(id).run();await db().prepare('DELETE FROM strategy_runs WHERE id=?').bind(id).run();invalidateStateCache();
 });
 
@@ -1452,26 +1470,36 @@ test('missing archive inputs terminate evaluation repair instead of pinning the 
  await db().prepare('DELETE FROM fundamental_snapshots WHERE run_id=?').bind(id).run();await db().prepare('DELETE FROM strategy_runs WHERE id=?').bind(id).run();invalidateStateCache();
 });
 
-test('staged peer lookup matches canonical peer selection at the exact 45-day boundary',async()=>{
- const id='peer-boundary-parity',now='2026-10-01T00:00:00.000Z',targetEnd='2025-12-31T12:00:00Z';
- await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,processed,stage,strategy_hash) VALUES(?,?,?,'complete','Peer boundary · full',7,7,13,?)").bind(id,now,now,currentHash()).run();
- const make=(symbol,cik,revenue,margin,end)=>{const start=new Date(Date.parse(end)-365*864e5).toISOString(),evidence={source:'SEC test facts',url:`https://data.sec.gov/api/xbrl/companyfacts/CIK${String(cik).padStart(10,'0')}.json`,periodStart:start,periodEnd:end,availableAt:'2026-03-01T00:00:00Z',retrievedAt:'2026-03-02T00:00:00Z',currency:'USD',scope:'consolidated',rightsStatus:'redistribution-permitted',confidence:'high'},model={...evidence,periodStart:undefined,tag:'SIC 2834: synthetic manufacturing'},metric=value=>({value,unit:'USD',source:evidence});return{...base,symbol,cik,asOf:now,securityType:'common',listingStatus:'current',opportunityResearch:{earnings:{annual:[{start,end,metrics:{revenue:metric(revenue),grossProfit:metric(revenue*margin)}}],conflicts:[]},financialStrength:{industryModel:'industrial-operating-company'}},provenance:{...base.provenance,industryModel:model}};};
- const snapshots=[make('PEER-TARGET',700,100,.4,targetEnd),make('PEER-1',701,90,.3,targetEnd),make('PEER-2',702,110,.35,targetEnd),make('PEER-3',703,130,.25,targetEnd),make('PEER-4',704,80,.42,'2026-02-14T12:00:00Z'),make('PEER-OUTSIDE',705,120,.2,'2026-02-15T13:00:00Z'),make('PEER-ALT',704,80,.42,'2026-02-14T12:00:00Z')];
+// Replaced (sector rating models): the gross-margin peer lookup no longer
+// grades anything. Storage now builds per-industry distributions in passes;
+// this checks the staged result against the in-memory implementation, issuer
+// dedupe across listings, and that a saved rating is reproducible from its
+// saved snapshot alone.
+test('staged industry distributions match the in-memory grading and saved ratings reproduce from the snapshot',async()=>{
+ const id='industry-staging-parity',now='2026-10-01T00:00:00.000Z';
+ await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,processed,stage,strategy_hash) VALUES(?,?,?,'complete','Industry staging · full',13,13,13,?)").bind(id,now,now,currentHash()).run();
+ const make=(symbol,cik,margin)=>{const url=`https://data.sec.gov/api/xbrl/companyfacts/CIK${String(cik).padStart(10,'0')}.json`,evidence={source:'SEC test facts',url,periodEnd:'2026-06-30',availableAt:'2026-08-01T00:00:00Z',retrievedAt:'2026-08-02T00:00:00Z',currency:'USD',rightsStatus:'redistribution-permitted',confidence:'high'};
+  return {symbol,name:symbol,cik,asOf:now,securityType:'common',exchange:'Nasdaq',listingStatus:'current',provenance:{industryModel:{...evidence,source:'SEC EDGAR submissions · issuer SIC classification',tag:'SIC 2834: synthetic'},securityType:{...evidence,periodEnd:'2026-09-30'},exchange:{...evidence,periodEnd:'2026-09-30'}},
+   opportunityResearch:{earnings:{providerStatus:'retrieved',coverage:{annualPeriodsFound:0,quarterlyPeriodsFound:0,selectedUnit:'USD'},annual:[],quarterly:[],missing:[],conflicts:[],limitations:[],readyForScoring:false},
+    modelFacts:{version:'sec-model-facts-v1',cik,unit:'USD',basis:'annual',start:'2025-07-01',end:'2026-06-30',priorEnd:'2025-06-30',availableAt:'2026-08-01T23:59:59Z',retrievedAt:'2026-08-02T00:00:00Z',current:{revenue:100,grossProfit:60,netIncome:100*margin,operatingIncome:120*margin,operatingCashFlow:110*margin,capex:2,assets:300,equity:200,cash:50,liabilities:100},prior:{revenue:90,netIncome:80*margin},tags:{},annualNetIncome:[],conflicts:[]}}};};
+ const snapshots=Array.from({length:12},(_,index)=>make(`IND-${String(index).padStart(2,'0')}`,800+index,(index-2)/40));
+ snapshots.push({...make('IND-00B',800,-.05)});
  for(const snapshot of snapshots)await insertSnapshot(id,snapshot).run();await finishEvaluation(id,80);
- const persisted=(await db().prepare('SELECT payload FROM fundamental_snapshots WHERE run_id=? ORDER BY symbol').bind(id).all()).results.map(row=>JSON.parse(row.payload)),observations=persisted.map(peerObservation).filter(Boolean);
- const target=persisted.find(snapshot=>snapshot.symbol==='PEER-TARGET'),storedTarget=persisted.find(snapshot=>snapshot.symbol==='PEER-TARGET');
- assert.deepEqual(storedTarget.peerContext,peerContext(target,observations),'SQL staging and the canonical in-memory peer implementation agree on source checks, issuer dedupe, nearest peers, and exact date distance');
- assert(!storedTarget.peerContext.peers.some(peer=>peer.symbol==='PEER-OUTSIDE'));assert(storedTarget.peerContext.peers.some(peer=>peer.symbol==='PEER-4'));
- const savedText=(await db().prepare('SELECT evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol=?').bind(id,'PEER-TARGET').first()).evaluation,saved=JSON.parse(savedText).opportunity;
- assert(!savedText.includes('replayContext'),'saved ratings omit the audit trace that their saved inputs can rebuild');
- const targetEvaluation=replayOpportunityEvaluation(target,observations),peerFactor=targetEvaluation.factors.find(item=>item.id==='competitivePosition'),peerReplay=peerFactor.calculation.replayContext;
- assert.deepEqual([targetEvaluation.score,targetEvaluation.snapshotHash,targetEvaluation.factors.map(item=>item.score)],[saved.score,saved.snapshotHash,saved.factors.map(item=>item.score)],'the rebuilt trace belongs to the same rating');
- assert.equal(peerReplay.peerCandidateSet.complete,true);assert(peerReplay.peerCandidateSet.candidates.some(peer=>peer.symbol==='PEER-ALT'),'raw alternate listing must be retained so replay can independently apply the duplicate-conflict rule');assert(peerReplay.peerCandidateSet.candidates.some(peer=>peer.symbol==='PEER-4'));
- assert.deepEqual(replayOpportunityFactor('competitivePosition',{...peerFactor,featureValue:peerFactor.score/10}),{status:'verified',score:peerFactor.score,errors:[]});
+ const persisted=(await db().prepare('SELECT payload,evaluation FROM fundamental_snapshots WHERE run_id=? ORDER BY symbol').bind(id).all()).results.map(row=>({snapshot:JSON.parse(row.payload),saved:JSON.parse(row.evaluation).opportunity}));
+ const plain=persisted.map(item=>{const copy=structuredClone(item.snapshot);delete copy.industryContext;return copy;});
+ const observations=plain.map(industryObservation).filter(Boolean),distributions=buildIndustryDistributions(observations);
+ assert.equal(distributions.find(item=>item.key==='operating:4:2834').issuers,12,'two listings of one issuer vote once');
+ for(const [index,item] of persisted.entries()){
+  const expected=buildIndustryContext(industryObservation(plain[index]),distributions);
+  assert.deepEqual(item.snapshot.industryContext,expected,`${item.snapshot.symbol}: staged and in-memory positions agree`);
+  const again=evaluateOpportunityDossier(item.snapshot,opportunityDossierFromSnapshot(item.snapshot));
+  assert.deepEqual([again.score,again.evaluationHash,again.ratingStatus],[item.saved.score,item.saved.evaluationHash,item.saved.ratingStatus],'the saved snapshot reproduces the saved rating');
+ }
+ assert.ok(persisted.some(item=>item.saved.factors.some(factor=>factor.calculation.inputs.some(input=>input.name.endsWith(':peer-count')&&input.value===12))),'industry peers graded the ratings');
+ const kept=(await db().prepare('SELECT COUNT(*) AS n FROM opportunity_industry_distributions WHERE run_id=?').bind(id).first()).n,left=(await db().prepare('SELECT COUNT(*) AS n FROM opportunity_industry_issuers WHERE run_id=?').bind(id).first()).n;
+ assert.ok(kept>0,'the distributions behind the published ratings are saved');assert.equal(left,0,'per-issuer staging rows are dropped once distributions exist');
  await db().prepare('DELETE FROM fundamental_snapshots WHERE run_id=?').bind(id).run();await db().prepare('DELETE FROM strategy_runs WHERE id=?').bind(id).run();invalidateStateCache();
 });
-
-
 test('snapshot import preserves full official preferred-share names without truncation',()=>{
  const name='Kimco Realty Corporation Class L Depositary Shares, each of which represents a one-one thousandth fractional interest in a share of 5.125% Class L Cumulative Redeemable Preferred Stock, liquidation preference $25,000.00 per share';
  const value={...base,symbol:'KIM-L',name,securityType:'preferred'};

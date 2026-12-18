@@ -5,7 +5,7 @@ import {evaluateOpportunity} from '../../.test-build/opportunity-engine.mjs';
 
 const asOf='2026-10-03T12:00:00Z';
 const source=(overrides={})=>({source:'SEC fixture',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json',periodStart:'2025-10-01',periodEnd:'2026-09-30',availableAt:'2026-10-01T00:00:00Z',retrievedAt:asOf,currency:'USD',scope:'consolidated',rightsStatus:'unknown',confidence:'high',...overrides});
-const snapshot=()=>({symbol:'AUDIT',name:'Synthetic diagnostic fixture',asOf,securityType:'common',listingStatus:'current',price:10,marketCap:1000,revenue:100,fcf:20,netIncome:15,cash:100,debt:30,provenance:{price:source({periodStart:undefined,periodEnd:'2026-10-02',availableAt:'2026-10-02T20:00:00Z'}),marketCap:source({periodStart:undefined,periodEnd:'2026-10-02',availableAt:'2026-10-02T20:00:00Z'}),revenue:source(),fcf:source(),netIncome:source(),cash:source({periodStart:undefined}),debt:source({periodStart:undefined})}});
+const snapshot=()=>({symbol:'AUDIT',name:'Synthetic diagnostic fixture',asOf,securityType:'common',listingStatus:'current',price:10,marketCap:1000,revenue:100,fcf:20,netIncome:15,cash:100,debt:30,provenance:{price:source({periodStart:undefined,periodEnd:'2026-10-02',availableAt:'2026-10-02T20:00:00Z'}),marketCap:source({periodStart:undefined,periodEnd:'2026-10-02',availableAt:'2026-10-02T20:00:00Z'}),industryModel:source({periodStart:undefined,source:'SEC EDGAR submissions · issuer SIC classification',tag:'SIC 3571: Electronic Computers'}),revenue:source(),fcf:source(),netIncome:source(),cash:source({periodStart:undefined}),debt:source({periodStart:undefined})}});
 const component=(report,factorId,componentId)=>report.factors.find(factor=>factor.factorId===factorId).components.find(item=>item.componentId===componentId);
 
 test('availability inspection is score neutral and keeps supported zero grades distinct from missing grades',()=>{
@@ -15,10 +15,14 @@ test('availability inspection is score neutral and keeps supported zero grades d
  const after=evaluateOpportunity(row);
  assert.deepEqual(after,before);
  assert.equal(report.scoreNeutral,true);
- assert.equal(component(report,'catalysts','growth-momentum').state,'usable');
- assert.equal(component(report,'catalysts','growth-momentum').gradeState,'zero');
- assert.equal(component(report,'management','insider-purchase-materiality').state,'missing');
- assert(component(report,'management','insider-purchase-materiality').reasons.some(reason=>reason.code==='ownership-denominator-unavailable'));
+ // Replaced: growth is a graded competitive component (zero growth is an
+ // observed, low grade), insider materiality left the model, and catalysts
+ // report only the reviewed-event requirement.
+ assert.equal(component(report,'competitivePosition','growth').state,'usable');
+ assert.equal(component(report,'catalysts','reviewed-material-event').state,'missing');
+ assert.equal(report.factors.find(factor=>factor.factorId==='catalysts').applicable,false);
+ assert.equal(component(report,'management','insider-purchase-materiality'),undefined);
+ assert.equal(report.model,'operating');
 });
 
 test('diagnostics distinguish missing values, absent provenance, stale observations and wrong market source',()=>{
@@ -65,7 +69,7 @@ test('rights state is reported separately from numeric availability and no raw v
  const row=snapshot();
  const report=auditOpportunityAvailability(row);
  const ratio=component(report,'valuation','sales-multiple');
- assert(ratio.inputs.some(input=>input.key==='ps'||input.key==='evSales'));
+ assert(ratio.inputs.some(input=>input.key==='marketCap'||input.key==='revenue'));
  assert(ratio.inputs.every(input=>input.rightsStatus==='unknown'||input.rightsStatus===null));
  const serialized=JSON.stringify(report);
  assert(!serialized.includes(row.symbol));

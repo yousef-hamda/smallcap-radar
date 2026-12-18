@@ -61,6 +61,10 @@ export function reviewShareSplits(snapshot:Snapshot,events:{date:string;factor:n
   if(unique.has(event.date)&&unique.get(event.date)!==event.factor)return snapshot;
   unique.set(event.date,event.factor);
  }
+ // A count dated before a split but filed after it may already be restated.
+ // Whether the filer did so is unknown, so the interval stays unreviewed.
+ for(const observation of shares.dependencies??[])for(const [date,value] of unique)
+  if(value!==1&&date>observation.periodEnd&&Date.parse(`${date}T00:00:00Z`)<=Date.parse(observation.availableAt))return snapshot;
  let factor=1;
  for(const [date,value] of unique)if(Date.parse(date)>start&&Date.parse(date)<=end)factor*=value;
  const ratio=snapshot.shareCountRatio!/factor;
@@ -157,4 +161,11 @@ export function opportunityHistoryMetrics(rows:{date:string;close:number;low?:nu
  const low52w=year.length>=240?Math.min(...year.map((r)=>r.low!=null&&Number.isFinite(r.low)&&r.low>0?r.low:r.close)):null;
  const ma30w=ma30Weeks(valid.map((r)=>({date:r.date,close:r.close})),asOf);
  return {return12m,low52w,ma30w};
+}
+
+/** The snapshot clock after a history fetch: the later of the stage clock and
+ * the fetch time, so evidence retrieved in this stage is never "from the future". */
+export function scanEvidenceAsOf(now: string, retrievedAt: string | undefined): string {
+  const fetched = retrievedAt ? Date.parse(retrievedAt) : Number.NaN;
+  return Number.isFinite(fetched) && fetched > Date.parse(now) ? new Date(fetched).toISOString() : now;
 }

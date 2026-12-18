@@ -8,7 +8,7 @@ import {reportedBorrowings} from '../../.test-build/sec.mjs';
 import {evaluateOpportunity} from '../../.test-build/opportunity-engine.mjs';
 import {evaluateOpportunityDossier} from '../../.test-build/opportunity-dossier.mjs';
 import {conflictAffectsKeys,modelFactorConflicts,proxyOpportunityEvidence} from '../../.test-build/opportunity-proxies.mjs';
-import {OPPORTUNITY_SPEC} from '../../.test-build/opportunity-spec.mjs';
+import {OPPORTUNITY_SPEC,ratingArithmeticValid,opportunityPointsTotal} from '../../.test-build/opportunity-spec.mjs';
 import {buildOpportunityThesis,hasReviewedEquityCapitalization,intrinsicValuationGrade} from '../../.test-build/opportunity-thesis.mjs';
 import {parseFilingObservations,persistFilingDocument} from '../../.test-build/filing-observations.mjs';
 import {env as runtimeEnv} from '../runtime/env.mjs';
@@ -21,7 +21,7 @@ const source=(start='2026-01-01',end='2026-06-30')=>({source:'SEC fixture',url:'
 const base=()=>{
  const raw={...source('2025-06-30','2026-06-30'),source:'SEC reported share ratio; corporate actions unverified'};
  const yahoo={...source(undefined,'2026-10-02'),source:'Yahoo Finance chart API · split-adjusted daily history and split events',url:'https://query1.finance.yahoo.com/v8/finance/chart/SYNTH?events=div%2Csplits',availableAt:'2026-10-02T21:00:00Z'};
- const snapshot={symbol:'SYNTH',name:'Fixture',asOf,securityType:'common',price:10,marketCap:1000,revenue:100,fcf:20,netIncome:15,cash:100,debt:30,splitAdjusted:false,shareCountRatio:1,dilution:0,provenance:{...Object.fromEntries(['revenue','fcf','netIncome'].map(k=>[k,source()]).concat(['cash','debt'].map(k=>[k,source(undefined)]))),shareCountRatio:raw,dilution:raw}};
+ const snapshot={symbol:'SYNTH',name:'Fixture',asOf,securityType:'common',price:10,marketCap:1000,revenue:100,fcf:20,netIncome:15,cash:100,debt:30,splitAdjusted:false,shareCountRatio:1,dilution:0,provenance:{industryModel:{...source(undefined,'2026-10-03'),source:'SEC EDGAR submissions · issuer SIC classification',availableAt:asOf,tag:'SIC 3571: Electronic Computers'},...Object.fromEntries(['revenue','fcf','netIncome'].map(k=>[k,source()]).concat(['cash','debt'].map(k=>[k,source(undefined)]))),shareCountRatio:raw,dilution:raw}};
  return reviewShareSplits(snapshot,[],'2025-06-01','2026-10-02',yahoo);
 };
 const factor=(s,id)=>evaluateOpportunity(s).factors.find(x=>x.id===id);
@@ -59,8 +59,9 @@ test('intrinsic sensitivities use owner cash flow and a conservative earnings cr
  const [bear,base,bull]=thesis.valuation.scenarios;assert(bear.valuePerSecurity<=base.valuePerSecurity&&base.valuePerSecurity<=bull.valuePerSecurity);
  for(const item of thesis.valuation.scenarios){assert.equal(item.equityValue,Math.min(item.cashflowValue,item.earningsValue));assert.equal(item.upside,item.valuePerSecurity/s.price-1);assert.equal(item.discount,1-s.price/item.valuePerSecurity);}
  assert.notEqual(base.upside,base.discount);assert(intrinsicValuationGrade(thesis)>=0);
- const evaluation=evaluateOpportunity(s);assert.equal(evaluation.factors[0].calculation.rubricId,'valuation-model-v5-opportunity');assert(evaluation.factors[0].calculation.inputs.some(item=>item.name==='base:intrinsic estimate'));assert.equal(evaluation.thesis.action,'research-required');
- const proxy=proxyOpportunityEvidence(s).valuation;assert.equal(proxy.calculation.replayContext.schemaVersion,'opportunity-valuation-factor-replay-v1');assert.deepEqual(replayOpportunityFactor('valuation',{...proxy,featureValue:proxy.score/10}),{status:'verified',score:proxy.score,errors:[]},'structured replay must reproduce the unchanged production valuation score');
+ const evaluation=evaluateOpportunity(s);assert.equal(evaluation.factors[0].calculation.rubricId,'valuation-model-v6-sector');assert(evaluation.factors[0].calculation.inputs.some(item=>item.name==='base:intrinsic estimate'));assert.equal(evaluation.thesis.action,'research-required');
+ // Replaced: research/opportunity-grade-replay.mjs reproduces only the v5 rubric; a v6 trace is reported as unsupported, never as verified.
+ const proxy=proxyOpportunityEvidence(s).valuation;assert.equal(proxy.calculation.replayContext.schemaVersion,'opportunity-valuation-factor-replay-v2');assert.notEqual(replayOpportunityFactor('valuation',{...proxy,featureValue:proxy.score/10}).status,'verified');
 });
 
 test('intrinsic valuation recognizes a break-even bear case without changing factor weights',()=>{
@@ -129,16 +130,18 @@ test('a profitable mismatched quarter cannot create a TTM margin or cash-convers
  const s=base();s.provenance.cash.periodStart=undefined;s.provenance.debt.periodStart=undefined;
  assert.ok(factor(s,'earningsQuality').score>0);
  const mismatched={...s,provenance:{...s.provenance,fcf:source('2026-04-01','2026-06-30'),netIncome:source('2026-04-01','2026-06-30')}};
- assert.equal(factor(mismatched,'earningsQuality').score,3,'only the independently comparable cash-conversion component remains');
+ // Replaced: the old fixed denominator kept a 3/10 conversion grade; mismatched windows now leave every ratio missing.
+ assert.equal(factor(mismatched,'earningsQuality').score,0);assert.equal(factor(mismatched,'earningsQuality').modelInputCoveragePct,0);
  const badBalance={...s,provenance:{...s.provenance,debt:source(undefined,'2026-03-31')}};badBalance.provenance.debt.periodStart=undefined;
- assert.ok(factor(badBalance,'financialStrength').score<factor(s,'financialStrength').score);
+ // Replaced: a misaligned balance is now missing (lower coverage), not a lower grade.
+ assert.ok(factor(badBalance,'financialStrength').modelInputCoveragePct<factor(s,'financialStrength').modelInputCoveragePct);
+ assert.match(String(factor(badBalance,'financialStrength').calculation.inputs.find(item=>item.name==='cash-debt:grade').value),/^missing:/);
 });
 
 test('contract liabilities are identified separately and cannot create positive catalyst points',()=>{
  const s={...base(),backlog:{amount:10000,expectedRecognitionBy:'2026-12-31'},provenance:{...base().provenance,backlog:{...source(undefined),tag:'ContractWithCustomerLiabilityCurrent'}}};
  assert.equal(commercialObservationKind(s),'contract-liability');assert.equal(factor(s,'catalysts').score,0);
- s.provenance.backlog.tag='RevenueRemainingPerformanceObligation';assert.equal(factor(s,'catalysts').score,0);assert.equal(factor(s,'catalysts').modelInputCoveragePct,30,'RPO is a discovery input, not a reviewed future catalyst');
- delete s.backlog.expectedRecognitionBy;assert.equal(factor(s,'catalysts').modelInputCoveragePct,0,'RPO without a conversion window is not a six-month discovery input');
+ s.provenance.backlog.tag='RevenueRemainingPerformanceObligation';assert.equal(factor(s,'catalysts').score,0);assert.equal(factor(s,'catalysts').counted,false,'RPO is unverified information, not a reviewed future catalyst');assert.equal(factor(s,'catalysts').points,0);
 });
 
 test('unreviewed splits cannot earn alignment or dilution-protection points',()=>{
@@ -161,8 +164,11 @@ test('every security type retains eight bounded grades without inheriting common
  for(const securityType of ['common','adr','preferred','warrant','right','unit','fund','debt','unknown']){
   const result=evaluateOpportunity({...base(),securityType});assert.equal(result.state,'ranked');assert.equal(result.rankingEligible,true);
   assert.equal(result.factors.length,8);assert.ok(result.factors.every(f=>Number.isFinite(f.score)&&f.score>=0&&f.score<=10));
-  assert.equal(result.score,Math.round(result.factors.reduce((sum,f)=>sum+Math.round(f.score*100)*f.weight,0)/10)/100);
-  if(!['common','adr'].includes(securityType))assert.ok(result.factors.filter(f=>f.id!=='technicalTiming').every(f=>f.score===0));
+  // Replaced: the old fixed-weight total gave other instruments technical points.
+  // Instruments are now 'not-rated', an unknown type has no score, and the
+  // stored total is the exact sum of points over effective weights.
+  assert.equal(ratingArithmeticValid(result),true);assert.equal(result.score,opportunityPointsTotal(result.factors));
+  if(!['common','adr'].includes(securityType)){assert.ok(result.factors.every(f=>f.score===0&&f.points===0));assert.equal(result.ratingStatus,securityType==='unknown'?'insufficient':'not-rated');assert.equal(result.score,0);}
  }
  assert.equal(OPPORTUNITY_SPEC.factors.reduce((sum,f)=>sum+f.weight,0),100);
 });
@@ -207,28 +213,15 @@ test('comparable peers require distinct issuers, fiscal windows and sufficient o
  assert.equal(peerContext(own,peers.map(p=>({...p,sic:9999}))).grade,null);
 });
 
-test('competitive-position proxy replays issuer margins, derived growth and canonical peer percentile',()=>{
- const own=valuationFixture();own.provenance.industryModel={...source(),tag:'SIC 3571: Computer equipment'};own.grossMargin=.6;own.provenance.grossMargin=source();own.operatingMarginTrend=.05;own.provenance.operatingMarginTrend=source();own.revenueGrowth=.2;own.provenance.revenueGrowth=source('2025-01-01','2025-12-31');
- for(const period of own.opportunityResearch.earnings.annual)period.metrics.grossProfit={value:period.metrics.revenue.value*.6,unit:'USD',source:period.metrics.revenue.source};
- const observation=peerObservation(own),candidates=Array.from({length:24},(_,i)=>{const peer=structuredClone(own),revenue=observation.revenue*(.3+i*.1),grossMargin=i/40,cik=i+2,url=`https://data.sec.gov/api/xbrl/companyfacts/CIK${String(cik).padStart(10,'0')}.json`;peer.symbol=`PEER${i}`;peer.cik=cik;peer.provenance.industryModel={...source(),url,tag:'SIC 3571: Computer equipment'};for(const period of peer.opportunityResearch.earnings.annual){const sourceMetric={...source(period.start,period.end),url};period.metrics.revenue={value:revenue,unit:'USD',source:sourceMetric};period.metrics.grossProfit={value:revenue*grossMargin,unit:'USD',source:sourceMetric};}return peerObservation(peer);});
- own.peerContext=peerContext(own,candidates);own.peerReplayCandidates=candidates;const model=proxyOpportunityEvidence(own).competitivePosition;
- assert.equal(model.calculation.replayContext.peerCandidateSet.candidates.length,24,'full pre-cap candidates must be retained in replay context');
- assert(model.sources.some(source=>source.url===candidates[23].sources[0].url),'non-selected candidates that affect selection are included in source-rights lineage');
- assert(model.calculation.inputs.some(item=>item.name.startsWith('peer:')&&item.name.endsWith(':gross-margin')));
- assert.deepEqual(replayOpportunityFactor('competitivePosition',{...model,featureValue:model.score/10}),{status:'verified',score:model.score,errors:[]});
- const tamper=mutate=>{const audit={...model,featureValue:model.score/10,calculation:structuredClone(model.calculation)};mutate(audit);assert.notEqual(replayOpportunityFactor('competitivePosition',audit).status,'verified');};
- const firstSelectedName=model.calculation.inputs.find(item=>item.name.startsWith('peer:')&&item.name.endsWith(':gross-margin')).name.split(':')[1];
- tamper(a=>{const index=a.calculation.replayContext.peerCandidateSet.candidates.findIndex(peer=>peer.symbol===firstSelectedName);a.calculation.replayContext.peerCandidateSet.candidates.splice(index,1);});
- tamper(a=>{a.calculation.replayContext.peerCandidateSet.candidates.find(peer=>peer.symbol===firstSelectedName).revenue*=1.5;});
- tamper(a=>{a.calculation.inputs.find(item=>item.name==='industry-peer-gross-margin:grade').value=0;});
- tamper(a=>{a.calculation.inputs.find(item=>item.name==='growth:revenueGrowth').value+=.1;});
- tamper(a=>{a.calculation.inputs.find(item=>item.name==='gross-margin:grossMargin').value+=.1;});
- tamper(a=>{a.score+=1;});
- const reordered=structuredClone(model);reordered.calculation.replayContext.peerCandidateSet.candidates.reverse();assert.deepEqual(replayOpportunityFactor('competitivePosition',{...reordered,featureValue:reordered.score/10}),{status:'verified',score:model.score,errors:[]},'selection must not depend on input row order');
- const peerEntries=model.calculation.inputs.map((item,index)=>item.name.startsWith('peer:')?index:-1).filter(index=>index>=0);assert(peerEntries.length>=2);const reorderedTrace=structuredClone(model);[reorderedTrace.calculation.inputs[peerEntries[0]],reorderedTrace.calculation.inputs[peerEntries[1]]]=[reorderedTrace.calculation.inputs[peerEntries[1]],reorderedTrace.calculation.inputs[peerEntries[0]]];assert.notEqual(replayOpportunityFactor('competitivePosition',{...reorderedTrace,featureValue:model.score/10}).status,'verified');
- const conflicting=structuredClone(own);conflicting.peerReplayCandidates=conflicting.peerReplayCandidates.slice(0,5);const alternate=structuredClone(conflicting.peerReplayCandidates[0]);alternate.symbol='ALT';alternate.replayContext.issuer.symbol='ALT';alternate.grossMargin=.99;alternate.replayContext.issuer.annual[0].metrics.grossProfit.value=alternate.revenue*.99;conflicting.peerReplayCandidates.push(alternate);conflicting.peerContext=peerContext(conflicting,conflicting.peerReplayCandidates);const conflictModel=proxyOpportunityEvidence(conflicting).competitivePosition;assert.equal(conflictModel.calculation.inputs.find(item=>item.name==='industry-peer-gross-margin:grade').value,'missing-zero');assert.deepEqual(replayOpportunityFactor('competitivePosition',{...conflictModel,featureValue:conflictModel.score/10}),{status:'verified',score:conflictModel.score,errors:[]});
- const incomplete={...own,peerReplayCandidates:undefined};const incompleteModel=proxyOpportunityEvidence(incomplete).competitivePosition;assert.equal(replayOpportunityFactor('competitivePosition',{...incompleteModel,featureValue:incompleteModel.score/10}).status,'unsupported','selected peer list alone cannot prove top-20 selection');
+// Replaced: the gross-margin peer replay no longer grades anything. Industry
+// percentiles (tests/engine/sector-models.test.mjs) cover distinct issuers,
+// ties, outliers, small groups and reproducibility from the saved position.
+test('gross-margin peer observations remain available to storage but do not change the competitive grade',()=>{
+ const own=valuationFixture();own.grossMargin=.6;own.provenance.grossMargin=source();
+ const before=proxyOpportunityEvidence(own).competitivePosition;own.peerContext={version:'sec-sic-size-period-v1',asOf,method:'fixture',grade:0,peers:[],gaps:[]};
+ assert.equal(proxyOpportunityEvidence(own).competitivePosition.score,before.score);
 });
+
 test('SEC artifacts survive module reload, validate hashes and identities, and expire without stale substitution',async()=>{
  const url='https://data.sec.gov/api/xbrl/companyfacts/CIK0000000007.json',now=Date.now(),payload={cik:7,facts:{'us-gaap':{}}};
  await recordSecArtifact(url,payload,undefined,now);
@@ -251,7 +244,11 @@ test('browser uses canonical grades from newer rubric releases without recalcula
  const snapshot=valuationFixture(),evaluation=evaluateOpportunity(snapshot),compact={symbol:snapshot.symbol,name:snapshot.name,asOf:snapshot.asOf,provenance:{}};
  const newer={...evaluation,hash:'future-release',evaluationHash:'future-release:stable'};
  assert.equal(canonicalRating(compact,newer),newer);
- for(const invalid of [{...newer,score:newer.score+1},{...newer,asOf:'2020-01-01'},{...newer,factors:newer.factors.slice(0,7)}])assert.throws(()=>canonicalRating(compact,invalid));
+ // Replaced: evaluations carrying ratingStatus are checked server-side by
+ // isCurrentOpportunityEvaluation; the browser checks identity and ranges only.
+ assert.ok(newer.ratingStatus);
+ for(const invalid of [{...newer,ratingStatus:'rated',score:101},{...newer,ratingStatus:'rated',score:Number.NaN},{...newer,ratingStatus:'unknown-tier'},{...newer,dataCoveragePct:120},{...newer,asOf:'2020-01-01'},{...newer,evaluationHash:'other:stable'},{...newer,factors:undefined}])assert.throws(()=>canonicalRating(compact,invalid));
+ const legacy={...newer};delete legacy.ratingStatus;assert.throws(()=>canonicalRating(compact,legacy),'without a status the fixed-weight check still applies');
  assert.throws(()=>canonicalRating(compact,undefined));
 });
 
@@ -289,16 +286,15 @@ test('typed source conflicts withhold only dependent model components while unkn
  s.ma30w=9;s.low52w=8;s.high52w=12;s.return12m=.2;
  for(const key of ['price','ma30w','low52w','high52w','return12m'])s.provenance[key]={...source(),...(key==='price'?{}:{source:'Yahoo Finance chart API · split-adjusted daily history and split events'}),periodStart:undefined,periodEnd:'2026-10-02',availableAt:'2026-10-02T21:00:00Z'};
  const clean=proxyOpportunityEvidence(s);
- assert.equal(clean.catalysts.score,0);assert.equal(clean.catalysts.coveragePct,30);assert(clean.financialStrength.score>0);assert(clean.technicalTiming.score>0);
+ assert.equal(clean.catalysts.score,0);assert.equal(clean.catalysts.coveragePct,0);assert(clean.financialStrength.score>0);assert(clean.technicalTiming.score>0);
  const backlogConflict='backlog: 1 (frames) مقابل 2 (Company Facts) في 2026-06-30; same fiscal window/unit/scope; symmetric difference 50.000000% > 1%';
  const backlog={...s,sourceConflicts:[backlogConflict]};
  const scoped=proxyOpportunityEvidence(backlog);
- const backlogGrade=clean.catalysts.calculation.inputs.find(item=>item.name==='backlog:grade').value;
- assert.equal(scoped.catalysts.score,0);assert.equal(backlogGrade,0);assert.equal(scoped.catalysts.coveragePct,clean.catalysts.coveragePct-30,'only the backlog discovery component loses input coverage');
- assert.equal(scoped.catalysts.calculation.inputs.find(item=>item.name==='backlog:grade').value,'withheld-conflict');
+ // Replaced: backlog is no longer a scored input, so its conflict touches no grade.
+ assert.equal(scoped.catalysts.score,0);
  assert.equal(scoped.financialStrength.score,clean.financialStrength.score);
  assert.equal(scoped.technicalTiming.score,clean.technicalTiming.score);
- assert.deepEqual(modelFactorConflicts(backlog,'catalysts'),[backlogConflict]);
+ assert.deepEqual(modelFactorConflicts(backlog,'catalysts'),[]);
  assert.deepEqual(modelFactorConflicts(backlog,'technicalTiming'),[]);
  assert.equal(conflictAffectsKeys(backlog.sourceConflicts,['backlog']),true);
  assert.equal(conflictAffectsKeys(backlog.sourceConflicts,['cash','debt']),false);

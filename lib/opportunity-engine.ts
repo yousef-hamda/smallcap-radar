@@ -1,17 +1,19 @@
 import type { Snapshot, Provenance, Status } from './engine';
 import { proxyOpportunityEvidence } from './opportunity-proxies';
+import { readCompanyMetrics } from './opportunity-metrics';
 import { conflictAffectsKeys, modelFactorConflicts } from './opportunity-conflicts';
 import { usableEvidence, evidenceTimestamp, validEvidenceConversion } from './evidence';
-import { OPPORTUNITY_SPEC, opportunitySpecHash, type OpportunityFactorId, type OpportunityRiskTolerance } from './opportunity-spec';
-import { financialIntegrityFindings, operatingIssuerMetricsApplicable, commonPerShareMetricsApplicable } from './financial-integrity';
+import { NOT_RATED_SECURITY_TYPES, OPPORTUNITY_SPEC, opportunityDataCoverage, opportunityEffectiveWeights, opportunityFactorPoints, opportunityPointsTotal, opportunitySpecHash, ratingArithmeticValid, type OpportunityFactorId, type OpportunityRiskTolerance } from './opportunity-spec';
+import { commonEquityListing, financialIntegrityFindings, partnershipCommonUnits } from './financial-integrity';
 import {buildOpportunityThesis,type OpportunityThesis} from './opportunity-thesis';
-import type {RatingStatus} from './rating-status';
+import {ratingStatusForCoverage,type RatingStatus} from './rating-status';
+import {BUSINESS_KIND_LABELS,RATING_MODEL_LABELS,type BusinessKind,type RatingModelId} from './sector-models';
 
 export type OpportunityEvidence = {
   score: number | null;
   /** A deterministic model grade based on observed inputs, not a reviewed dossier. */
   proxy?: boolean;
-  /** Share of this factor's fixed weight backed by source-reviewed evidence (0–100). */
+  /** Share of this factor backed by source-reviewed evidence (0–100). */
   coveragePct?: number;
   /** Whether the algorithm produced a bounded grade for the factor (0–100). */
   algorithmicCoveragePct?: number;
@@ -46,15 +48,29 @@ export type OpportunityEvaluation = {
   evidencedWeight: number;
   coveragePct: number;
   algorithmicCoveragePct: number;
-  /** Fixed-weight share of proxy components with usable observed inputs. */
+  /** Same number as dataCoveragePct; kept for saved-row readers. */
   modelInputCoveragePct: number;
+  /** Which sector model graded the listing; null when none applies. */
+  ratingModel?: RatingModelId | null;
+  businessKind?: BusinessKind;
+  /** Arabic sentence that states what the rating covers. */
+  ratingNote?: string;
   confidence: 'low' | 'medium' | 'high';
   rankingEligible: boolean;
   thesis: OpportunityThesis;
   factors: Array<{
     id: OpportunityFactorId;
     label: string;
+    /** Published weight of the factor. */
     weight: number;
+    /** False when the factor has no working source and left the denominator. */
+    counted?: boolean;
+    /** Percent of this listing's final score carried by the factor. */
+    effectiveWeight?: number;
+    /** True when the factor carries no part of this listing's score. */
+    excluded?: boolean;
+    /** Plain names of the factor's inputs that were not observed. */
+    missingInputs?: string[];
     score: number;
     points: number;
     evidenced: boolean;
@@ -192,9 +208,16 @@ export function isOpportunityIdentityEvidenceValid(provenance:Provenance,asOf:st
 }
 
 /**
- * Complete single category evaluator. Missing components earn zero on the
- * fixed denominator. Evidence and safety findings never hide a numeric rank.
+ * One evaluator for every listing. The score is the weighted grade of the
+ * inputs that were observed, out of the inputs obtainable for the kind of
+ * company; a listing with too few of them, or one that is not a company share,
+ * keeps its row and has no score. It measures quality and price of a company
+ * against standards and peers. It is not a probability of any return.
  */
+/** Calculators that regrade the same SEC and chart numbers the sector models
+ * already read. They establish sourcing, while one rubric grades everybody. */
+const SAME_INPUT_RUBRICS = /^(?:earnings-quality|financial-strength-industrial|technical-timing)/;
+
 export function evaluateOpportunity(
   snapshot: Snapshot,
   evidence: OpportunityEvidenceSet = {},
@@ -216,10 +239,10 @@ export function evaluateOpportunity(
     && !!securityEvidence && isOpportunityIdentityEvidenceValid(securityEvidence, snapshot.asOf)
     && !!exchangeEvidence && isOpportunityIdentityEvidenceValid(exchangeEvidence, snapshot.asOf);
   const securityValid = securityKnown
-    && snapshot.securityType === 'common'
+    && commonEquityListing(snapshot)
     && (OPPORTUNITY_SPEC.supportedExchanges as readonly string[]).includes(snapshot.exchange!);
   const adrNeedsConversion=securityKnown&&snapshot.securityType==='adr'&&(OPPORTUNITY_SPEC.supportedExchanges as readonly string[]).includes(snapshot.exchange!);
-  if(snapshot.listingStatus==='not-confirmed-current')add('listing-membership','UNKNOWN','Current official listing is unconfirmed; retained with complete numeric grades and no unsupported investment credit.');
+  if(snapshot.listingStatus==='not-confirmed-current')add('listing-membership','UNKNOWN','Current official listing is unconfirmed; the row is retained without a score.');
   add('security',!securityKnown?'UNKNOWN':securityValid?'PASS':adrNeedsConversion?'UNKNOWN':'FAIL',adrNeedsConversion?'ADR identified; per-ADR conversion ratio must be reconciled before per-share valuation.':`${snapshot.securityType ?? 'unknown security type'} / ${snapshot.exchange ?? 'unknown exchange'}`);
 
   const capEvidence = snapshot.provenance.marketCap;
@@ -247,9 +270,15 @@ export function evaluateOpportunity(
   const integrityFindings = financialIntegrityFindings(snapshot);
   if (integrityFindings.length) add('financial-integrity', 'UNKNOWN', integrityFindings.join('; '), 'evidence');
 
-  const models = proxyOpportunityEvidence(snapshot, horizonMonths, {replayTrace});
+  const thesis = buildOpportunityThesis(snapshot, horizonMonths);
+  const models = proxyOpportunityEvidence(snapshot, horizonMonths, {replayTrace, thesis});
+  const business = readCompanyMetrics(snapshot, thesis);
+  const instrumentExcluded = NOT_RATED_SECURITY_TYPES.has(snapshot.securityType ?? '') && !partnershipCommonUnits(snapshot), shell = business.kind === 'shell';
+  const companyShare = snapshot.listingStatus !== 'not-confirmed-current' && (commonEquityListing(snapshot) || snapshot.securityType === 'adr') && !shell;
+  // Without an SEC classification no model grades the company; only reviewed
+  // factors can still be counted, which rarely reaches the minimum coverage.
   let evidencedWeight = 0;
-  const factors = OPPORTUNITY_SPEC.factors.map(spec => {
+  const graded = OPPORTUNITY_SPEC.factors.map(spec => {
     const supplied = evidence[spec.id];
     const model = models[spec.id]!;
     // Model scores and coverage are reconstructed from the snapshot. A supplied
@@ -275,50 +304,68 @@ export function evaluateOpportunity(
       && calculationValid
       && sources.length > 0
       && sources.length === (candidate?.sources ?? []).length;
-    // A reviewed partial assessment is normalized to the full factor once.
-    // Model grades already use their complete fixed component denominator.
-    const applicable = snapshot.listingStatus!=='not-confirmed-current' && (spec.id === 'technicalTiming' || (operatingIssuerMetricsApplicable(snapshot)
-      && (spec.id !== 'valuation' || commonPerShareMetricsApplicable(snapshot))));
     // A generic grade or an unmaterial event cannot turn historical momentum,
     // backlog, or a calendar date into the user's future-catalyst thesis.
     const catalystScore = spec.id === 'catalysts' ? materialReviewedCatalystScore(candidate, snapshot.asOf, horizonMonths) : null;
     const catalystQualified = spec.id !== 'catalysts' || catalystScore !== null;
-    const useReviewed = applicable && evidenced && !proxy && catalystQualified;
-    const score = !applicable ? 0 : useReviewed
-      ? Math.round(Math.round((catalystScore ?? candidate!.score!) * 100) * Math.round(rawCoverage * 100) / 10000) / 100
-      : Math.round((assessmentConflicts.length ? 0 : model.score!) * 100) / 100;
-    const algorithmicCoveragePct = 100;
-    const modelInputCoveragePct = applicable ? Math.max(0, Math.min(100, model.coveragePct ?? 0)) : 0;
+    const useReviewed = companyShare && evidenced && !proxy && catalystQualified;
+    // Reviewed judgement replaces the model grade. A calculator over the same
+    // reported numbers does not: it only confirms their sourcing.
+    const replaceGrade = useReviewed && !SAME_INPUT_RUBRICS.test(candidate!.calculation!.rubricId);
+    // A conflict inside a supplied assessment withholds that assessment. Model
+    // grades read their own facts; conflicts in those facts are handled per
+    // component (sourceConflicts) or drop the fact during SEC extraction.
+    const withheld = !companyShare;
+    const score = withheld ? 0 : replaceGrade ? Math.round((catalystScore ?? candidate!.score!) * 100) / 100 : model.score!;
     const coveragePct = useReviewed ? rawCoverage : 0;
-    const points = Math.round(score * 100) * spec.weight / 1000;
+    // What was not reviewed or observed is missing: it lowers data coverage and
+    // the factor's share of the score, and never earns or costs points itself.
+    const modelInputCoveragePct = withheld ? 0 : replaceGrade ? Math.floor(rawCoverage * 100 + 1e-7) / 100 : model.coveragePct ?? 0;
     const complete = useReviewed && coveragePct === 100;
     if (useReviewed) evidencedWeight += spec.weight * coveragePct / 100;
     return {
       id: spec.id,
       label: spec.label,
       weight: spec.weight,
+      // Catalysts have no automatic source for anyone, so they count only when
+      // a source-reviewed material event passes the strict check above.
+      counted: spec.id !== 'catalysts' || replaceGrade,
       score,
-      points,
       evidenced: useReviewed,
       complete,
       coveragePct,
-      algorithmicCoveragePct,
+      algorithmicCoveragePct: 100,
       modelInputCoveragePct,
       // Missing confidence on otherwise auditable evidence is uncertainty, not
       // proof of low-quality evidence. It can never contribute to high overall
       // confidence, but it may support medium confidence for a complete rank.
-      confidence: useReviewed ? candidate!.confidence ?? 'medium' : 'low',
-      rationale: !applicable ? 'Instrument payoff or ADR conversion is unverified; operating-company points are withheld. This listing retains its final numeric grade and ranking.' : useReviewed ? `${candidate!.rationale} ${catalystScore !== null ? `Only the strongest qualifying material event earns catalyst credit (${catalystScore}/10). ` : ''}Final factor grade includes ${rawCoverage}% reviewed coverage; missing dimensions earn zero.` : assessmentConflicts.length ? `Factor assessment conflict: ${assessmentConflicts.join('; ')}; this factor is withheld until reconciled.` : conflicts.length ? `${model.rationale} Conflicted inputs are withheld; independent component points remain diagnostic only.` : spec.id === 'catalysts' && candidate && !catalystQualified ? `${candidate.rationale} ${model.rationale} Supplied catalyst review does not establish a source-reviewed, quantified, material event within the horizon; no catalyst points are awarded.` : proxy ? candidate!.rationale : `${candidate?.rationale ?? ''} ${model.rationale}`,
-      sources: useReviewed ? sources : model.sources,
-      calculation: !applicable ? model.calculation : useReviewed ? { ...candidate!.calculation!, inputs: [...candidate!.calculation!.inputs, ...(catalystScore !== null ? [{ name: 'reviewed-original-grade', value: candidate!.score! }, { name: 'qualified-material-event-score', value: catalystScore }] : []), { name: 'reviewed-grade', value: catalystScore ?? candidate!.score! }, { name: 'reviewed-coverage-pct', value: rawCoverage }] } : model.calculation,
+      confidence: useReviewed ? candidate!.confidence ?? 'medium' as const : 'low' as const,
+      rationale: !companyShare ? model.rationale
+        : replaceGrade ? `${candidate!.rationale} ${catalystScore !== null ? `يُحتسب أقوى حدث جوهري موثق فقط (${catalystScore}/10). ` : ''}راجعت المصادر ${rawCoverage}% من هذا العامل؛ الباقي غير متاح.`
+        : assessmentConflicts.length ? `${model.rationale} تعارض في المراجعة المرفقة (${assessmentConflicts.slice(0, 3).join('; ')})؛ لم تُستخدم المراجعة.`
+        : candidate?.proxy ? candidate.rationale : model.rationale,
+      sources: replaceGrade ? sources : model.sources,
+      calculation: replaceGrade ? { ...candidate!.calculation!, inputs: [...candidate!.calculation!.inputs, ...(catalystScore !== null ? [{ name: 'reviewed-original-grade', value: candidate!.score! }, { name: 'qualified-material-event-score', value: catalystScore }] : []), { name: 'reviewed-grade', value: catalystScore ?? candidate!.score! }, { name: 'reviewed-coverage-pct', value: rawCoverage }] } : model.calculation,
       conflicts,
-      ...(!useReviewed ? { proxy: true } : {}),
+      ...(!replaceGrade ? { proxy: true } : {}),
     };
   });
+  const dataCoveragePct = opportunityDataCoverage(graded), weights = opportunityEffectiveWeights(graded);
+  const ratingStatus: RatingStatus = instrumentExcluded || shell ? 'not-rated' : ratingStatusForCoverage(dataCoveragePct);
+  const scored = ratingStatus === 'rated' || ratingStatus === 'partial';
+  // Without a rating there are no points; factor grades stay as diagnostics.
+  const factors = graded.map((factor, index) => ({ ...factor, effectiveWeight: weights[index], excluded: weights[index] === 0, missingInputs: missingFactorInputs(factor.calculation?.inputs ?? []), points: scored ? opportunityFactorPoints(factor.score, weights[index]) : 0 }));
 
   const coveragePct = evidencedWeight;
   const algorithmicCoveragePct = Math.round(factors.reduce((total, factor) => total + (factor.algorithmicCoveragePct * factor.weight / 100), 0) * 100) / 100;
-  const modelInputCoveragePct = Math.round(factors.reduce((total, factor) => total + (factor.modelInputCoveragePct * factor.weight / 100), 0) * 100) / 100;
+  const modelInputCoveragePct = dataCoveragePct;
+  const ratingNote = instrumentExcluded ? 'هذه الورقة ليست سهم شركة عاديًا، لذلك لا تُقيَّم.'
+    : shell ? 'شركة استحواذ بلا نشاط تشغيلي، لذلك لا تُقيَّم.'
+    : snapshot.listingStatus === 'not-confirmed-current' ? 'الإدراج الحالي غير مؤكد، لذلك لا توجد درجة.'
+    : !companyShare ? 'نوع الورقة غير معروف، لذلك لا توجد درجة.'
+    : business.kind === 'asset-holding' ? `${Math.round((business.heldShare ?? 0) * 100)}% من أصول الشركة أصول رقمية؛ قيمتها تتبع هذا الأصل ولا يقيسها أي نموذج للشركات، لذلك لا توجد درجة.`
+    : business.model === null ? `تصنيف نشاط الشركة لدى SEC غير متاح أو بلا نموذج مناسب؛ البيانات المراجعة ${dataCoveragePct}% من الممكن.${scored ? '' : ' لا توجد درجة.'}`
+    : `${RATING_MODEL_LABELS[business.model!]} · ${BUSINESS_KIND_LABELS[business.kind]} · البيانات المتاحة ${dataCoveragePct}% من الممكن.${scored ? ' الدرجة تقيس جودة الشركة وسعرها، وليست احتمال ربح.' : ' البيانات لا تكفي لإعطاء درجة.'}`;
   const requiredFactorsPresent = OPPORTUNITY_SPEC.requiredRankedFactors.every(id => factors.find(factor => factor.id === id)?.complete);
   const sourceEligible = !hardFailure
     && !hardUnknown
@@ -328,7 +375,7 @@ export function evaluateOpportunity(
   const researchState: OpportunityState = hardFailure ? 'excluded' : sourceEligible ? 'ranked' : 'needs-research';
   const rankingEligible = true;
   const state: OpportunityState = 'ranked';
-  const score = opportunityWeightedScore(factors);
+  const score = scored ? opportunityPointsTotal(factors) : 0;
   const requiredFactorConfidence = factors
     .filter(factor => (OPPORTUNITY_SPEC.requiredRankedFactors as readonly string[]).includes(factor.id))
     .map(factor => factor.confidence);
@@ -344,7 +391,6 @@ export function evaluateOpportunity(
         ? 'Meets safety checks and has sourced evidence for all material diligence factors; score is diagnostic, not a return probability.'
         : 'Visible for research, but one or more material factors or the evidence-coverage threshold is incomplete.';
 
-  const thesis=buildOpportunityThesis(snapshot,horizonMonths);
   if(!replayTrace)delete thesis.valuation.replayContext;
   const materialReviewedCatalyst = hasMaterialReviewedCatalyst(factors.find(factor => factor.id === 'catalysts'), snapshot.asOf, horizonMonths);
   const financingSource = snapshot.provenance.deathSpiral;
@@ -369,7 +415,7 @@ export function evaluateOpportunity(
     hash: opportunitySpecHash(),
     asOf: snapshot.asOf,
     snapshotHash: opportunitySnapshotHash(snapshot),
-    evaluationHash: evaluationFingerprint({ snapshot:fingerprintSnapshot, factors, score, horizonMonths, riskTolerance,thesis }),
+    evaluationHash: evaluationFingerprint({ snapshot:fingerprintSnapshot, factors, score, ratingStatus, dataCoveragePct, horizonMonths, riskTolerance,thesis }),
     thesis,
     researchState,
     sourceEligible,
@@ -378,6 +424,11 @@ export function evaluateOpportunity(
     state,
     status,
     score,
+    ratingStatus,
+    dataCoveragePct,
+    ratingModel: companyShare ? business.model : null,
+    businessKind: business.kind,
+    ratingNote,
     evidencedWeight,
     coveragePct,
     algorithmicCoveragePct,
@@ -386,7 +437,7 @@ export function evaluateOpportunity(
     rankingEligible,
     factors,
     checks,
-    reason: `Final deterministic research grade; sorted across every listing. ${reason}`,
+    reason: `Deterministic research grade (${ratingStatus}); it is not a probability of profit. ${reason}`,
   };
 }
 
@@ -400,6 +451,11 @@ function evaluationFingerprint(value: unknown) {
 }
 
 /** Validate persisted shape and arithmetic, not merely a matching version label. */
+/** Components traced as missing, withheld or not applicable, by plain name. */
+function missingFactorInputs(inputs: ReadonlyArray<{ name: string; value: unknown }>): string[] {
+  return inputs.filter(item => item.name.endsWith(':grade') && typeof item.value === 'string').map(item => item.name.slice(0, -6));
+}
+
 export function isCurrentOpportunityEvaluation(value: unknown): value is OpportunityEvaluation {
   if (!value || typeof value !== 'object') return false;
   const evaluation = value as OpportunityEvaluation;
@@ -407,27 +463,17 @@ export function isCurrentOpportunityEvaluation(value: unknown): value is Opportu
     && typeof evaluation.evaluationHash === 'string' && evaluation.evaluationHash.startsWith(evaluation.hash + ':')
     && typeof evaluation.snapshotHash === 'string' && evaluation.snapshotHash.startsWith(evaluation.hash + ':')
     && evaluation.state === 'ranked' && evaluation.rankingEligible === true
-    && finite(evaluation.score) && evaluation.score >= 0 && evaluation.score <= 100
-    && Math.abs(evaluation.score * 100 - Math.round(evaluation.score * 100)) < 1e-8
-    && finite(evaluation.modelInputCoveragePct) && evaluation.modelInputCoveragePct >= 0 && evaluation.modelInputCoveragePct <= 100
-    && Array.isArray(evaluation.factors) && evaluation.factors.length === 8
-    && OPPORTUNITY_SPEC.factors.every((spec, index) => {
-      const matches = evaluation.factors.filter(factor => factor.id === spec.id);
-      const factor = matches[0];
-      return matches.length === 1 && evaluation.factors[index].id === spec.id && factor.weight === spec.weight && finite(factor.score)
-        && finite(factor.modelInputCoveragePct) && factor.modelInputCoveragePct >= 0 && factor.modelInputCoveragePct <= 100
-        && factor.score >= 0 && factor.score <= 10 && finite(factor.points)
-        && Math.abs(factor.score * 100 - Math.round(factor.score * 100)) < 1e-8
-        && Math.abs(factor.points - Math.round(factor.score * 100) * spec.weight / 1000) < 1e-8
-        && !!factor.calculation?.rubricId && factor.calculation.inputs.length > 0;
-    }) && Math.abs(evaluation.score - opportunityWeightedScore(evaluation.factors)) < 1e-8
-    && Math.abs(evaluation.modelInputCoveragePct - Math.round(evaluation.factors.reduce((sum, factor) => sum + factor.modelInputCoveragePct * factor.weight / 100, 0) * 100) / 100) < 1e-8;
+    && evaluation.ratingStatus !== undefined && ratingArithmeticValid(evaluation)
+    && evaluation.modelInputCoveragePct === evaluation.dataCoveragePct
+    && typeof evaluation.ratingNote === 'string' && evaluation.ratingNote.length > 0
+    && (evaluation.ratingModel === null || (typeof evaluation.ratingModel === 'string' && evaluation.ratingModel in RATING_MODEL_LABELS))
+    && evaluation.factors.every(factor => !!factor.calculation?.rubricId && factor.calculation.inputs.length > 0
+      // Catalysts enter the score only with their reviewed-event calculation.
+      && factor.excluded === (factor.effectiveWeight === 0)
+      && Array.isArray(factor.missingInputs) && factor.missingInputs.every(item => typeof item === 'string')
+      // An archived summary keeps the list but not the trace it came from.
+      && (!(factor.calculation?.inputs ?? []).some(item => item.name.endsWith(':grade')) || JSON.stringify(factor.missingInputs) === JSON.stringify(missingFactorInputs(factor.calculation?.inputs ?? [])))
+      && factor.counted === (factor.id !== 'catalysts' || (factor.calculation.rubricId === 'catalysts-v2-explicit-units' && factor.evidenced)));
 }
 
 export function opportunitySnapshotHash(snapshot: Snapshot) { const stable={...snapshot};delete stable.peerReplayCandidates;return evaluationFingerprint(stable); }
-
-/** Factor grades have hundredth precision. Sum integer thousandths and round
- * once to a final hundredth, avoiding floating point half-cent errors. */
-export function opportunityWeightedScore(factors: Array<{score:number;weight:number}>) {
-  return Math.round(factors.reduce((sum,factor)=>sum+Math.round(factor.score*100)*factor.weight,0)/10)/100;
-}
