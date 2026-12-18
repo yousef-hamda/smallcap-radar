@@ -1,6 +1,8 @@
 import {completeDirectoryFiles,readCompleteDirectory,saveCompleteDirectory,previouslyTrackedCompanies} from './directory-cache';
 import {readSecArtifact,recordSecArtifact,secArtifactCik} from './sec-artifact-cache';
-import {persistFilingDocument} from './filing-observations';
+import {persistFilingDocument,parseFilingObservations,FILING_PARSER_VERSION} from './filing-observations';
+import {env as workerEnv} from 'cloudflare:workers';
+import {factsPredateFiling,readSecBulk,secBulkCopy} from './sec-bulk-client';
 import {persistSecFinancialSource,secFinancialSourceCapacityAvailable,SEC_FINANCIAL_SOURCE_MAX_BYTES} from './sec-filing-sources';
 import { reserveProviderRequest } from './provider-quota';
 import type { Snapshot, Provenance, InsiderPurchase, SecFilingResearch } from './engine';
@@ -38,7 +40,7 @@ export function sanitizeHistoricalBar(bar: MarketBar): MarketBar {
   if (!consistent) return { ...bar, open: undefined, high: undefined, low: undefined, volume: volumeValid ? bar.volume : undefined };
   return { ...bar, volume: volumeValid ? bar.volume : undefined };
 }
-export type HistoricalResult = { url:string; history:MarketBar[]; splits:{date:string;factor:number}[]|null; source:string; retrievedAt:string; availableAt:string; meta?:any; splitReviewCoverageStart?:string; requestedLookbackDays?:number };
+export type HistoricalResult = { url:string; history:MarketBar[]; splits:{date:string;factor:number}[]|null; source:string; retrievedAt:string; availableAt:string; meta?:any; splitReviewCoverageStart?:string; requestedLookbackDays?:number; fullFetchedAt?:string };
 export class HistoricalSessionsUnavailableError extends Error {
   readonly retryable=false;
   constructor(symbol:string){super(`${symbol}: no historical sessions returned by Yahoo, Cboe or Nasdaq`);this.name='HistoricalSessionsUnavailableError';}
@@ -231,6 +233,27 @@ export async function fetchJson(url: string, timeoutMs = 8_000, ttlMs = 30_000, 
   })();
   inflight.set(url, request);
   try { return await request; } finally { inflight.delete(url); }
+}
+
+/** Scan reads of SEC companyfacts and submissions: the nightly bulk copy when
+ * it is valid, otherwise the live request. */
+export async function fetchSecJson(url:string,timeoutMs=8_000,ttlMs=6*60*60_000,attempts=3){
+  return await readSecBulk(url)??fetchJson(url,timeoutMs,ttlMs,attempts);
+}
+
+/** An archived copy of an immutable EDGAR document, verified by its hash.
+ * EDGAR does not change a filed accession, so a scan need not download it
+ * again; most Form 4 and 8-K documents of a scan were archived by earlier ones. */
+async function archivedFilingDocument(accession:string,url:string):Promise<{body:string;retrievedAt:string;contentHash:string}|null>{
+  try{
+    const database=(workerEnv as any)?.DB;if(!database)return null;
+    const rows=(await database.prepare('SELECT content_hash,retrieved_at,encoding,body FROM filing_documents WHERE accession=? AND url=?').bind(accession,url).all()).results as any[];
+    if(rows.length!==1||rows[0].encoding!=='gzip')return null;
+    const bytes=rows[0].body instanceof Uint8Array?rows[0].body:new Uint8Array(rows[0].body);
+    const body=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+    const digest=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body)))].map(value=>value.toString(16).padStart(2,'0')).join('');
+    return digest===rows[0].content_hash?{body,retrievedAt:String(rows[0].retrieved_at),contentHash:digest}:null;
+  }catch{return null;}
 }
 
 function quotePatch(row?: NasdaqRow) {
@@ -558,6 +581,12 @@ export async function fetchSec8KItemIndex(payload:any,cik:number,asOf:string,ret
  for(const filing of selected){
   const remaining=deadline-Date.now();if(remaining<=0){failedDocuments+=selected.length-items.length-failedDocuments-truncatedDocuments;break;}
   try{
+   const saved=await archivedFilingDocument(filing.accession,filing.url);
+   if(saved&&/<(?:html|document|ix:[a-z]+)/i.test(saved.body)){
+    fetchedDocuments++;totalBytes+=new TextEncoder().encode(saved.body).byteLength;
+    items.push({accession:filing.accession,filed:filing.filed,form:'8-K',url:filing.url,referencedItemNumbers:parseSec8KItemReferences(saved.body),contentHash:saved.contentHash,parserVersion:FILING_PARSER_VERSION,observations:parseFilingObservations(saved.body,asOf)});
+    continue;
+   }
    const response=await providerFetch(filing.url,{headers:{...requestHeaders(filing.url),Accept:'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'},signal:AbortSignal.timeout(Math.min(5_000,remaining))});
    if(!response.ok){failedDocuments++;recordProviderIssue(`SEC 8-K ${filing.accession}: HTTP ${response.status}`);continue;}
    const body=await readLimitedText(response,FORM_8K_DOCUMENT_BYTES,FORM_8K_TOTAL_BYTES-totalBytes);
@@ -712,6 +741,9 @@ export async function historicalMarketData(symbol: string, asOf = new Date().toI
     const fallback=cached.history.filter(row=>row.date>=from&&row.date<=to&&Number.isFinite(Date.parse(`${row.date}T00:00:00Z`))&&new Date(`${row.date}T00:00:00Z`).toISOString().slice(0,10)===row.date&&Number.isFinite(row.close)&&row.close>0);
     if(fallback.length){recordProviderIssue(`${symbol}: Nasdaq returned no usable sessions; using dated bundled history fallback`);return {url,history:fallback,splits:null,source:'Nasdaq historical · bundled dated fallback after empty response',retrievedAt:quickCache.generatedAt,availableAt:quickCache.generatedAt};}
    }
+   // Yahoo reports an unknown symbol and Nasdaq answered with no sessions: asking
+   // again within this scan cannot help.
+   if(yahooNotFound)throw new HistoricalSessionsUnavailableError(symbol);
    throw Error(`${symbol}: no historical sessions returned; successful empty responses may reflect temporary upstream or schema failures`);
   }
   return { url, history:history as MarketBar[], splits:null,source:'Nasdaq historical API · corporate actions unavailable',retrievedAt:new Date().toISOString(),availableAt:`${history.at(-1)!.date}T21:00:00.000Z` };
@@ -738,6 +770,7 @@ export async function fetchInsiderPurchases(cik: number,asOf:string,submissionsI
     // single company file open for more than a minute.
     let fetchedForm4Count=0,failedForm4Count=0,reviewedForm4Count=0,invalidForm4Count=0,unattemptedForm4Count=0;
     const httpStatusCounts:Record<string,number>={};
+    const archivedAt=new Map<string,string>();
     const deadline=Date.now()+INSIDER_FORM4_MAX_DURATION_MS;
     for (let offset=0;offset<filings.length;offset+=4) {
       if(Date.now()>=deadline){unattemptedForm4Count=filings.length-offset;break;}
@@ -748,7 +781,9 @@ export async function fetchInsiderPurchases(cik: number,asOf:string,submissionsI
       const url = `https://www.sec.gov/Archives/edgar/data/${cik}/${accessionPath}/${rawDocument}`;
       let responseStatus:number|undefined;
       const remaining=Math.max(1,deadline-Date.now());
-      const xml = await providerFetch(url, { headers: requestHeaders(url), signal: AbortSignal.timeout(Math.min(8_000,remaining)) }).then(async response => {responseStatus=response.status;if(!response.ok)return '';return (await readLimitedText(response,512_000,512_000)).text;}).catch(() => '');
+      const saved=await archivedFilingDocument(filing.accession,url);
+      if(saved)archivedAt.set(url,saved.retrievedAt);
+      const xml = saved ? saved.body : await providerFetch(url, { headers: requestHeaders(url), signal: AbortSignal.timeout(Math.min(8_000,remaining)) }).then(async response => {responseStatus=response.status;if(!response.ok)return '';return (await readLimitedText(response,512_000,512_000)).text;}).catch(() => '');
       if (!xml) {failedForm4Count++;if(responseStatus!=null)httpStatusCounts[String(responseStatus)]=(httpStatusCounts[String(responseStatus)]??0)+1;recordProviderIssue(`SEC Form 4 ${filing.accession}: ${responseStatus==null?'network failure':`HTTP ${responseStatus}`}`);return;}
       fetchedForm4Count++;
       if(!/<ownershipDocument(?:\s|>)/i.test(xml)||!/<\/ownershipDocument\s*>/i.test(xml)||!/<issuer(?:\s|>)/i.test(xml)||!/<reportingOwner(?:\s|>)/i.test(xml)){
@@ -756,7 +791,7 @@ export async function fetchInsiderPurchases(cik: number,asOf:string,submissionsI
       }
       const issuerBlock=xml.match(/<issuer>[\s\S]*?<\/issuer>/i)?.[0]??'';
       if(Number(read('issuerCik',issuerBlock))!==cik){invalidForm4Count++;recordProviderIssue('SEC Form 4 issuer identity mismatch');return;}
-      const archived=await persistFilingDocument({cik,accession:filing.accession,url,filed:filing.filed,retrievedAt:new Date().toISOString(),asOf,body:xml});
+      const archived=saved?{contentHash:saved.contentHash}:await persistFilingDocument({cik,accession:filing.accession,url,filed:filing.filed,retrievedAt:new Date().toISOString(),asOf,body:xml});
       const blocks = xml.match(new RegExp('<nonDerivativeTransaction[\\s\\S]*?<\\/nonDerivativeTransaction>', 'gi')) ?? [];
       const ownerBlock = xml.match(new RegExp('<reportingOwner>[\\s\\S]*?<\\/reportingOwner>', 'i'))?.[0] ?? '';
       const owner = read('rptOwnerName', ownerBlock) || 'مبلّغ داخلي غير مسمّى';
@@ -794,7 +829,7 @@ export async function fetchInsiderPurchases(cik: number,asOf:string,submissionsI
     if(unattemptedForm4Count)limitations.push(`The ${INSIDER_FORM4_MAX_DURATION_MS/1000}-second profile research budget ended with ${unattemptedForm4Count} selected filing document(s) not fetched; coverage is partial.`);
     if(!failedForm4Count&&!invalidForm4Count&&!unattemptedForm4Count&&reviewedForm4Count<filings.length)limitations.push(`${reviewedForm4Count} of ${filings.length} selected Form 4 filings passed document validation.`);
     const message=complete?'All Form 4 filings in the verified 12-month SEC index window were fetched and reviewed for code-P common-share purchases; code P alone does not distinguish public-market and private purchases.':limitations.join(' ');
-    const observedPurchaseSources=[...new Map(parsed.map(item=>[item.source,{source:'SEC Form 4 code-P common-share transaction',url:item.source,contentHash:item.contentHash,accession:filings.find(filing=>item.source?.includes(filing.accession.replaceAll('-','')))?.accession,periodEnd:item.date,availableAt:item.filed&&item.filed<asOf.slice(0,10)?item.filed+'T23:59:59.000Z':asOf,retrievedAt:new Date().toISOString(),currency:'USD',confidence:'high' as const,rightsStatus:'redistribution-permitted' as const,parserVersion:'form4-common-purchases-v2'}])).values()];
+    const observedPurchaseSources=[...new Map(parsed.map(item=>[item.source,{source:'SEC Form 4 code-P common-share transaction',url:item.source,contentHash:item.contentHash,accession:filings.find(filing=>item.source?.includes(filing.accession.replaceAll('-','')))?.accession,periodEnd:item.date,availableAt:item.filed&&item.filed<asOf.slice(0,10)?item.filed+'T23:59:59.000Z':asOf,retrievedAt:archivedAt.get(item.source??'')??new Date().toISOString(),currency:'USD',confidence:'high' as const,rightsStatus:'redistribution-permitted' as const,parserVersion:'form4-common-purchases-v2'}])).values()];
     return {purchases,observedPurchaseSources,observedPurchaseValue:amendments.length?0:parsed.reduce((sum,item)=>sum+item.value,0),coverage:{...coverage,fetchedForm4Count,failedForm4Count,reviewedForm4Count,invalidForm4Count,unattemptedForm4Count,httpStatusCounts,state,message}};
   } catch(error) {
     const end=asOf.slice(0,10),windowStart=dateOffset(end,-INSIDER_FORM4_WINDOW_DAYS);
@@ -808,7 +843,9 @@ async function attachOpportunityEarnings(snapshot: Snapshot, facts: unknown, pro
   // into the past or rejected as future evidence.
   let retrievedAt = new Date().toISOString();
   snapshot.asOf = retrievedAt;
-  let reportedEarnings = buildSecEarningsQualityAssessment(Number(snapshot.cik), facts, snapshot.asOf, retrievedAt);
+  // Bulk copies keep their true download time as evidence.
+  const factsAt = () => secBulkCopy(facts)?.retrievedAt ?? retrievedAt, submissionsAt = secBulkCopy(submissions)?.retrievedAt;
+  let reportedEarnings = buildSecEarningsQualityAssessment(Number(snapshot.cik), facts, snapshot.asOf, factsAt());
   let profileFxSeries: EcbDailySeries[] | null = null;
   let profileFxFailure: string | undefined;
   let result: typeof reportedEarnings & { currencyTranslation?: { state: 'complete' | 'partial' | 'unavailable'; sourceCurrency: string; targetCurrency: 'USD'; annualConvertedPeriods: number; quarterlyConvertedPeriods: number; annualWithheldPeriods: number; quarterlyWithheldPeriods: number; source: string; disclosure: string } } = reportedEarnings;
@@ -819,7 +856,7 @@ async function attachOpportunityEarnings(snapshot: Snapshot, facts: unknown, pro
     const fx = await fetchEcbDailySeries(reportedEarnings.coverage.selectedUnit, start, end, reason => { profileFxFailure = reason; });
     profileFxSeries = fx;
     retrievedAt = new Date().toISOString(); snapshot.asOf = retrievedAt;
-    reportedEarnings = buildSecEarningsQualityAssessment(Number(snapshot.cik), facts, snapshot.asOf, retrievedAt);
+    reportedEarnings = buildSecEarningsQualityAssessment(Number(snapshot.cik), facts, snapshot.asOf, factsAt());
     const annual = fx ? convertEarningsPeriodsToUsd(reportedEarnings.periods.annual, reportedEarnings.coverage.selectedUnit, fx, retrievedAt) : null;
     const quarterly = fx ? convertEarningsPeriodsToUsd(reportedEarnings.periods.quarterly, reportedEarnings.coverage.selectedUnit, fx, retrievedAt) : null;
     const annualConverted = annual?.periods ?? reportedEarnings.periods.annual;
@@ -853,11 +890,11 @@ async function attachOpportunityEarnings(snapshot: Snapshot, facts: unknown, pro
   const industryModel = issuerModel?.industryModel;
   if (issuerModel) snapshot.provenance.industryModel = {
     source: 'SEC EDGAR submissions · issuer SIC classification',
-    url: submissionsUrlFor(Number(snapshot.cik)), periodEnd: snapshot.asOf.slice(0, 10),
-    availableAt: snapshot.asOf, retrievedAt, tag: `SIC ${issuerModel.sic}: ${issuerModel.sicDescription}`,
+    url: submissionsUrlFor(Number(snapshot.cik)), periodEnd: (submissionsAt ?? snapshot.asOf).slice(0, 10),
+    availableAt: submissionsAt ?? snapshot.asOf, retrievedAt: submissionsAt ?? retrievedAt, tag: `SIC ${issuerModel.sic}: ${issuerModel.sicDescription}`,
     confidence: 'high', rightsStatus: 'unknown',
   };
-  const financialStrength = buildSecFinancialStrengthInputs(Number(snapshot.cik), facts, snapshot.asOf, retrievedAt, reportedEarnings, industryModel);
+  const financialStrength = buildSecFinancialStrengthInputs(Number(snapshot.cik), facts, snapshot.asOf, factsAt(), reportedEarnings, industryModel);
   if (profileFxSeries && reportedEarnings.coverage.selectedUnit !== 'USD') {
     const translated = convertFinancialMetricsToUsd(financialStrength.metrics, reportedEarnings.coverage.selectedUnit, profileFxSeries, retrievedAt);
     financialStrength.metrics = translated.metrics;
@@ -910,7 +947,7 @@ async function attachOpportunityEarnings(snapshot: Snapshot, facts: unknown, pro
       readyForScoring: !!financialStrength.assessment,
     },
     technicalTiming,
-    ...(includeFilingIndex ? { secFilings: {...parseSecFilingIndex(submissions, Number(snapshot.cik), snapshot.asOf, 60, retrievedAt),...(form8KItemIndex?{form8KItemIndex}:{}),...(financialSourceIndex?{financialSourceIndex}:{})} } : {}),
+    ...(includeFilingIndex ? { secFilings: {...parseSecFilingIndex(submissions, Number(snapshot.cik), submissionsAt ?? snapshot.asOf, 60, submissionsAt ?? retrievedAt),...(form8KItemIndex?{form8KItemIndex}:{}),...(financialSourceIndex?{financialSourceIndex}:{})} } : {}),
   };
   Object.assign(snapshot,alignSnapshotFinancials(snapshot));
 }
@@ -935,12 +972,16 @@ export async function enrichSnapshotsWithSecOpportunity(snapshots: Snapshot[], m
   }
   const url = `https://data.sec.gov/api/xbrl/companyfacts/CIK${String(cik).padStart(10, '0')}.json`;
   try {
-    const [facts, submissions] = await Promise.all([
-      fetchJson(url, 8_000, 6 * 60 * 60_000, 2),
-      fetchJson(submissionsUrlFor(cik), 8_000, 6 * 60 * 60_000, 2).catch(() => null),
+    const [bulkFacts, submissions] = await Promise.all([
+      readSecBulk(url),
+      fetchSecJson(submissionsUrlFor(cik), 8_000, 6 * 60 * 60_000, 2).catch(() => null),
     ]);
-    const filingIndex=await fetchSec8KItemIndex(submissions,cik,new Date().toISOString());
-    const insider=await fetchInsiderPurchases(cik,new Date().toISOString(),submissions);
+    // A copy made before the issuer's latest report would hide that report.
+    const facts = bulkFacts && !factsPredateFiling(bulkFacts, submissions) ? bulkFacts : await fetchJson(url, 8_000, 6 * 60 * 60_000, 2);
+    // A bulk filing index ends at its download, not now: coverage windows end there too.
+    const indexAt = secBulkCopy(submissions)?.retrievedAt ?? new Date().toISOString();
+    const filingIndex=await fetchSec8KItemIndex(submissions,cik,indexAt,indexAt);
+    const insider=await fetchInsiderPurchases(cik,indexAt,submissions);
     await Promise.all(snapshots.map(async snapshot => {
       const stock = marketResearch?.bySymbol?.get(snapshot.symbol);
       if (stock) attachScanMarketResearch(snapshot, stock);

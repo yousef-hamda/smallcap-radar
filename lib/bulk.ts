@@ -1,5 +1,6 @@
 import type { Company } from './providers';
-import { NASDAQ_SCREENER, fetchJson } from './providers';
+import { NASDAQ_SCREENER, fetchJson, fetchSecJson } from './providers';
+import {secBulkCopy} from './sec-bulk-client';
 import type { Provenance, Snapshot } from './engine';
 import bundledFrames from './sec-frames.generated.json';
 import {REVENUE_TAGS, US_GAAP_REVENUE_TAGS, observations, latestInstant, trailingAnnual, COST_OF_REVENUE_TAGS, BACKLOG_TAGS, CONTRACT_LIABILITY_TAGS, reportedBorrowings, validCalendarDate} from './sec';
@@ -182,9 +183,12 @@ export async function fetchCompanyFactsFallback(candidateCiks: number[], asOf = 
       const cik = ciks[next++];
       const url = companyFactsUrl(cik);
       try {
-        const payload = await fetchJson(url, 8_000, 6 * 60 * 60_000, 3);
+        const payload = await fetchSecJson(url, 8_000, 6 * 60 * 60_000, 3);
         if (!companyFactsIdentityMatches(cik, payload)) throw new Error('SEC Company Facts issuer identity mismatch');
-        outcomes.push({ cik, parsed: parseCompanyFacts(cik, payload, asOf), error: null });
+        const parsed = parseCompanyFacts(cik, payload, asOf), copiedAt = secBulkCopy(payload)?.retrievedAt;
+        // A bulk copy was retrieved at its download, before this scan.
+        if (parsed && copiedAt) for (const fact of Object.values(parsed)) if (fact && typeof fact === 'object' && !Array.isArray(fact)) { (fact as StoredFact).observedAt = copiedAt; for (const part of (fact as StoredFact).components ?? []) part.observedAt = copiedAt; }
+        outcomes.push({ cik, parsed, error: null });
       } catch (error) {
         outcomes.push({ cik, parsed: undefined, error: error instanceof Error ? error : Error('SEC Company Facts error') });
       }
