@@ -18,12 +18,12 @@ export function HorizonTable({result}:{result:HorizonResult}){
   <thead><tr><th scope="col">ترتيب السهم يوم النشر</th><th scope="col">مقارنة بالصفر ومؤشر SPY</th><th scope="col">المتوسط</th><th scope="col">الوسيط</th></tr></thead>
   <tbody>{result.groups.map((group,index)=><tr key={index}><th scope="row">{groupNames[index]}<small>{count(group.stocks)} قياس</small></th>
    <td><div className="ladder-track" aria-hidden="true"><i className="ladder-zero"/>{result.spyMean!=null&&<i className="ladder-spy" style={{'--at':`${at(result.spyMean)}%`} as CSSProperties}/>}{group.mean!=null&&<i className={`ladder-bar ${group.mean>=0?'up':'down'}`} style={{'--from':`${Math.min(50,at(group.mean))}%`,'--size':`${Math.abs(at(group.mean)-50)}%`} as CSSProperties}/>}</div></td>
-   <td dir="ltr">{percent(group.mean)}</td><td dir="ltr">{percent(group.median)}</td></tr>)}</tbody></table>;
+   <td><span dir="ltr">{percent(group.mean)}</span><small className="ladder-median">الوسيط <span dir="ltr">{percent(group.median)}</span></small></td><td dir="ltr">{percent(group.median)}</td></tr>)}</tbody></table>;
 }
 function Horizon({result,shortDates,shortWindows}:{result:HorizonResult;shortDates:number;shortWindows:number}){
  if(!result.dates)return <section className="horizon waiting"><h3>بعد {result.horizon} جلسة تداول</h3><p>{result.nextDue?<>أول نتيجة مستحقة نحو <time dir="ltr">{result.nextDue}</time>.</>:'يبدأ العد مع أول قائمة محفوظة.'}</p></section>;
  return <section className="horizon"><h3>بعد {result.horizon} جلسة تداول</h3>
-  {!result.enough&&<p className="short-record" role="note"><b>سجل قصير، لا يكفي للحكم</b> المتوفر {count(result.dates)} من {shortDates} تاريخًا منفصلًا، و{count(result.separateWindows)} من {shortWindows} فترات لا تتداخل.</p>}
+  {!result.enough&&<p className="short-record" role="note"><b>سجل قصير، لا يكفي للحكم</b> يلزم {shortDates} تاريخًا منفصلًا على الأقل (المتوفر {count(result.dates)})، و{shortWindows} فترات لا تتداخل (المتوفر {count(result.separateWindows)}).</p>}
   <HorizonTable result={result}/>
   <p className="ladder-key"><i aria-hidden="true"/> خط SPY للتواريخ نفسها: <span dir="ltr">{percent(result.spyMean)}</span></p>
   <dl className="data-grid">

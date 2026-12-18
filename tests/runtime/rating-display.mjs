@@ -4,7 +4,7 @@ import {DatabaseSync} from 'node:sqlite';
 import fs from 'node:fs';
 import {sqlite} from './env.mjs';
 import {fixtures} from '../../.test-build/fixtures.mjs';
-import {ensureSchema,db,currentHash,readState,insertSnapshot,invalidateStateCache,publishRunAggregatesBatch,advanceRunEvaluationsBatch,readCanonicalCompany} from '../../.test-build/storage.mjs';
+import {ensureSchema,db,currentHash,insertSnapshot,invalidateStateCache,publishRunAggregatesBatch,advanceRunEvaluationsBatch,readCanonicalCompany} from '../../.test-build/storage.mjs';
 import {GET} from '../../.test-build/radar-api.mjs';
 import {GET as reportGET} from '../../.test-build/scan-report-api.mjs';
 import {compareRatings} from '../../.test-build/rating-status.mjs';
