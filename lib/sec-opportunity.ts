@@ -29,6 +29,16 @@ export type SecIssuerModelClassification = {
  * model remains deliberately unavailable for financials, utilities, real
  * estate, government and unclassified issuers.
  */
+/** The SIC evidence every sector model is chosen from, as the scan and the
+ * profile both attach it from the issuer's SEC submissions record. */
+export function secIndustryEvidence(submissions: unknown, cik: number, availableAt: string, retrievedAt: string): Provenance | null {
+  const issuer = classifySecIssuerModel(submissions, cik);
+  return issuer ? {
+    source: 'SEC EDGAR submissions · issuer SIC classification', url: `https://data.sec.gov/submissions/CIK${String(cik).padStart(10, '0')}.json`, periodEnd: availableAt.slice(0, 10),
+    availableAt, retrievedAt, tag: `SIC ${issuer.sic}: ${issuer.sicDescription}`, confidence: 'high', rightsStatus: 'unknown',
+  } : null;
+}
+
 export function classifySecIssuerModel(payload: unknown, expectedCik: number): SecIssuerModelClassification | null {
   if (!payload || typeof payload !== 'object' || !Number.isSafeInteger(expectedCik) || expectedCik <= 0) return null;
   const record = payload as Record<string, unknown>;
@@ -811,8 +821,11 @@ export type SplitEventHistory = { splits: { date: string; factor: number }[] | n
  * only adds dated SEC observations; it never fills a gap with an estimate. */
 export function applySecModelResearch(snapshot: Snapshot, payload: unknown, history?: SplitEventHistory): Snapshot {
   const cik = Number(snapshot.cik), asOf = snapshot.asOf, retrievedAt = snapshot.provenance.industryModel?.retrievedAt ?? asOf;
-  if (!snapshot.opportunityResearch || classifySecCompanyFacts(payload, cik) !== 'retrieved') return snapshot;
-  let next: Snapshot = { ...snapshot, provenance: { ...snapshot.provenance }, opportunityResearch: { ...snapshot.opportunityResearch } };
+  if (classifySecCompanyFacts(payload, cik) !== 'retrieved') return snapshot;
+  // The aligned model facts do not depend on the earnings-history research; a
+  // row without it still gets them, with that research recorded as absent.
+  const research = snapshot.opportunityResearch ?? { earnings: { providerStatus: 'unavailable' as const, coverage: { annualPeriodsFound: 0, quarterlyPeriodsFound: 0, selectedUnit: '' }, annual: [], quarterly: [], missing: [], conflicts: [], limitations: ['Earnings-history research was not run for this row.'], readyForScoring: false } };
+  let next: Snapshot = { ...snapshot, provenance: { ...snapshot.provenance }, opportunityResearch: { ...research } };
   // Only a one-year interval is comparable between companies; the newest two
   // counts can be a few weeks apart. The split review itself is unchanged, and
   // an interval it cannot verify leaves the previous observation in place.

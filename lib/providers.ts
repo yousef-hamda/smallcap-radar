@@ -18,7 +18,7 @@ import type {DirectoryCompany} from './directory';
 import { translateSnapshotContent } from './translation';
 import { applyFinancingRisk } from './financing-risk';
 import { derivedEvidence } from './evidence';
-import { applySecModelResearch, type SplitEventHistory, buildSecEarningsQualityAssessment, buildSecFinancialStrengthInputs, classifySecCompanyFacts, classifySecIssuerModel } from './sec-opportunity';
+import { applySecModelResearch, secIndustryEvidence, type SplitEventHistory, buildSecEarningsQualityAssessment, buildSecFinancialStrengthInputs, classifySecCompanyFacts, classifySecIssuerModel } from './sec-opportunity';
 import { buildTechnicalTimingResearch } from './opportunity-market';
 import { secUserAgent } from './sec-user-agent';
 import {alignSnapshotFinancials} from './financial-integrity';
@@ -888,12 +888,8 @@ async function attachOpportunityEarnings(snapshot: Snapshot, facts: unknown, pro
   }
   const issuerModel = classifySecIssuerModel(submissions, Number(snapshot.cik));
   const industryModel = issuerModel?.industryModel;
-  if (issuerModel) snapshot.provenance.industryModel = {
-    source: 'SEC EDGAR submissions · issuer SIC classification',
-    url: submissionsUrlFor(Number(snapshot.cik)), periodEnd: (submissionsAt ?? snapshot.asOf).slice(0, 10),
-    availableAt: submissionsAt ?? snapshot.asOf, retrievedAt: submissionsAt ?? retrievedAt, tag: `SIC ${issuerModel.sic}: ${issuerModel.sicDescription}`,
-    confidence: 'high', rightsStatus: 'unknown',
-  };
+  const industryEvidence = secIndustryEvidence(submissions, Number(snapshot.cik), submissionsAt ?? snapshot.asOf, submissionsAt ?? retrievedAt);
+  if (industryEvidence) snapshot.provenance.industryModel = industryEvidence;
   const financialStrength = buildSecFinancialStrengthInputs(Number(snapshot.cik), facts, snapshot.asOf, factsAt(), reportedEarnings, industryModel);
   if (profileFxSeries && reportedEarnings.coverage.selectedUnit !== 'USD') {
     const translated = convertFinancialMetricsToUsd(financialStrength.metrics, reportedEarnings.coverage.selectedUnit, profileFxSeries, retrievedAt);

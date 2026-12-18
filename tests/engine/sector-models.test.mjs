@@ -290,3 +290,23 @@ test('the published spec records the constants the code applies, and they change
  assert.equal(OPPORTUNITY_SPEC.peerShrinkIssuers,PEER_SHRINK_ISSUERS);assert.equal(OPPORTUNITY_SPEC.minimumIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS);assert.equal(OPPORTUNITY_SPEC.assetHoldingShare,ASSET_HOLDING_SHARE);
  assert.equal(OPPORTUNITY_SPEC.version,'2.1.0-sector-models');
 });
+
+test('scan path: an ordinary operating company with SEC facts and a submissions SIC is rated, not insufficient',async()=>{
+ const {applySecModelResearch,secIndustryEvidence}=await import('../../.test-build/sec-opportunity.mjs');
+ const year=(end,start,accn,filed)=>({start,end,accn,filed,form:'10-K',fy:Number(end.slice(0,4)),fp:'FY'});
+ const flows={Revenues:[62e9,64e9],GrossProfit:[35e9,37e9],OperatingIncomeLoss:[9e9,10e9],NetIncomeLoss:[6e9,7.5e9],NetCashProvidedByUsedInOperatingActivities:[13e9,14e9],PaymentsToAcquirePropertyPlantAndEquipment:[1.5e9,1.4e9]};
+ const balances={Assets:[135e9,140e9],StockholdersEquity:[23e9,27e9],Liabilities:[112e9,113e9],AssetsCurrent:[32e9,34e9],LiabilitiesCurrent:[33e9,33e9],LongTermDebtNoncurrent:[50e9,49e9],CashAndCashEquivalentsAtCarryingValue:[13e9,14e9],CommonStockSharesOutstanding:[925e6,930e6]};
+ const periods=[year('2024-12-31','2024-01-01','0000051143-25-000010','2025-02-20'),year('2025-12-31','2025-01-01','0000051143-26-000010','2026-02-20')];
+ const us={};
+ for(const [tag,values] of Object.entries(flows))us[tag]={units:{USD:values.map((val,index)=>({...periods[index],val}))}};
+ for(const [tag,values] of Object.entries(balances))us[tag]={units:{[tag.includes('Shares')?'shares':'USD']:values.map((val,index)=>{const {start,...rest}=periods[index];return {...rest,val};})}};
+ const payload={cik:51143,entityName:'Example Machines',facts:{'us-gaap':us,dei:{EntityCommonStockSharesOutstanding:{units:{shares:[{end:'2026-02-10',val:930e6,accn:'0000051143-26-000010',filed:'2026-02-20',form:'10-K',fy:2025,fp:'FY'}]}}}}};
+ const raw={...sec({source:'SEC reported share ratio; corporate actions unverified',periodStart:'2025-06-30'}),dependencies:[sec({periodStart:undefined,periodEnd:'2025-06-30',availableAt:'2025-08-01T00:00:00Z'}),sec({periodStart:undefined})]};
+ let snapshot={symbol:'EXM',name:'Example Machines',cik:51143,asOf,securityType:'common',exchange:'NYSE',listingStatus:'current',price:270,marketCap:270*930e6,ma30w:260,low52w:220,high52w:300,return12m:.1,shareCountRatio:1.005,dilution:.005,splitAdjusted:false,deathSpiral:'clean',
+  provenance:{price:quote,marketCap:quote,ma30w:chart,low52w:chart,high52w:chart,return12m:chart,shareCountRatio:raw,dilution:raw,deathSpiral:sec({periodStart:undefined,tag:'financing-risk-v2; clean'})}};
+ assert.equal(evaluateOpportunity(snapshot).ratingStatus,'insufficient','without the SEC industry the company has no model');
+ snapshot.provenance.industryModel=secIndustryEvidence({cik:51143,sic:'3570',sicDescription:'Computer & Office Equipment'},51143,asOf,asOf);
+ snapshot=applySecModelResearch(snapshot,payload,{splits:[],coverageStart:'2025-06-01',coverageEnd:'2026-10-02',evidence:chart});
+ const result=evaluateOpportunity(snapshot);
+ assert.equal(result.ratingModel,'operating');assert.ok(['rated','partial'].includes(result.ratingStatus),`${result.ratingStatus} at ${result.dataCoveragePct}%`);assert.ok(result.score>0);
+});

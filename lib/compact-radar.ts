@@ -4,9 +4,11 @@ import type {OpportunityEvaluation} from './opportunity-engine';
 /** What one list card and the list controls read; nothing else crosses the wire.
  * Everything a company file shows is loaded by `/api/company` when it opens. */
 const snapshotFields=['symbol','name','nameAr','asOf','cik','securityType','listingStatus','exchange','sector','sectorAr','industry','industryAr','price','dailyChange','marketCap'] as const;
-const evaluationFields=['strategy','version','hash','asOf','score','ratingStatus','dataCoveragePct','snapshotHash','evaluationHash','state','status','researchState','rankingEligible','modelInputCoveragePct','coveragePct','confidence','horizonMonths'] as const;
+const evaluationFields=['strategy','version','hash','asOf','score','ratingStatus','dataCoveragePct','snapshotHash','evaluationHash','state','status','researchState','rankingEligible','modelInputCoveragePct','coveragePct','confidence','horizonMonths','ratingNote'] as const;
 // `excluded` marks a factor kept outside the score; the browser checks the rest.
-const factorFields=['id','weight','score','points','excluded'] as const;
+// `missingInputs` stays in the company file: up to eight names per factor would
+// multiply the list payload.
+const factorFields=['id','weight','effectiveWeight','score','points','excluded'] as const;
 const provenanceFields=['source','url','periodEnd','availableAt','retrievedAt','currency','confidence','tag'] as const;
 const pick=(value:any,fields:readonly string[])=>Object.fromEntries(fields.filter(key=>value?.[key]!==undefined).map(key=>[key,value[key]]));
 

@@ -470,7 +470,9 @@ export function isCurrentOpportunityEvaluation(value: unknown): value is Opportu
     && evaluation.factors.every(factor => !!factor.calculation?.rubricId && factor.calculation.inputs.length > 0
       // Catalysts enter the score only with their reviewed-event calculation.
       && factor.excluded === (factor.effectiveWeight === 0)
-      && Array.isArray(factor.missingInputs) && JSON.stringify(factor.missingInputs) === JSON.stringify(missingFactorInputs(factor.calculation?.inputs ?? []))
+      && Array.isArray(factor.missingInputs) && factor.missingInputs.every(item => typeof item === 'string')
+      // An archived summary keeps the list but not the trace it came from.
+      && (!(factor.calculation?.inputs ?? []).some(item => item.name.endsWith(':grade')) || JSON.stringify(factor.missingInputs) === JSON.stringify(missingFactorInputs(factor.calculation?.inputs ?? [])))
       && factor.counted === (factor.id !== 'catalysts' || (factor.calculation.rubricId === 'catalysts-v2-explicit-units' && factor.evidenced)));
 }
 
