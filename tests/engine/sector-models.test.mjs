@@ -299,13 +299,17 @@ test('scan path: an ordinary operating company with SEC facts and a submissions 
  const periods=[year('2024-12-31','2024-01-01','0000051143-25-000010','2025-02-20'),year('2025-12-31','2025-01-01','0000051143-26-000010','2026-02-20')];
  const us={};
  for(const [tag,values] of Object.entries(flows))us[tag]={units:{USD:values.map((val,index)=>({...periods[index],val}))}};
- for(const [tag,values] of Object.entries(balances))us[tag]={units:{[tag.includes('Shares')?'shares':'USD']:values.map((val,index)=>{const {start,...rest}=periods[index];return {...rest,val};})}};
+ for(const [tag,values] of Object.entries(balances))us[tag]={units:{[tag.includes('Shares')?'shares':'USD']:values.map((val,index)=>({...periods[index],start:undefined,val}))}};
  const payload={cik:51143,entityName:'Example Machines',facts:{'us-gaap':us,dei:{EntityCommonStockSharesOutstanding:{units:{shares:[{end:'2026-02-10',val:930e6,accn:'0000051143-26-000010',filed:'2026-02-20',form:'10-K',fy:2025,fp:'FY'}]}}}}};
  const raw={...sec({source:'SEC reported share ratio; corporate actions unverified',periodStart:'2025-06-30'}),dependencies:[sec({periodStart:undefined,periodEnd:'2025-06-30',availableAt:'2025-08-01T00:00:00Z'}),sec({periodStart:undefined})]};
  let snapshot={symbol:'EXM',name:'Example Machines',cik:51143,asOf,securityType:'common',exchange:'NYSE',listingStatus:'current',price:270,marketCap:270*930e6,ma30w:260,low52w:220,high52w:300,return12m:.1,shareCountRatio:1.005,dilution:.005,splitAdjusted:false,deathSpiral:'clean',
   provenance:{price:quote,marketCap:quote,ma30w:chart,low52w:chart,high52w:chart,return12m:chart,shareCountRatio:raw,dilution:raw,deathSpiral:sec({periodStart:undefined,tag:'financing-risk-v2; clean'})}};
  assert.equal(evaluateOpportunity(snapshot).ratingStatus,'insufficient','without the SEC industry the company has no model');
- snapshot.provenance.industryModel=secIndustryEvidence({cik:51143,sic:'3570',sicDescription:'Computer & Office Equipment'},51143,asOf,asOf);
+ // The loopback bulk copy keeps the SIC fields the model is chosen from.
+ const {compactSubmissions}=await import('../../scripts/sec-bulk-allowlist.mjs');
+ const submissions=compactSubmissions({cik:51143,sic:'3570',sicDescription:'Computer & Office Equipment',addresses:{},filings:{recent:{accessionNumber:[],filingDate:[],reportDate:[],acceptanceDateTime:[],form:[],primaryDocument:[]},files:[]}},51143);
+ snapshot.provenance.industryModel=secIndustryEvidence(submissions,51143,asOf,asOf);
+ assert.match(snapshot.provenance.industryModel.tag,/^SIC 3570:/);
  snapshot=applySecModelResearch(snapshot,payload,{splits:[],coverageStart:'2025-06-01',coverageEnd:'2026-10-02',evidence:chart});
  const result=evaluateOpportunity(snapshot);
  assert.equal(result.ratingModel,'operating');assert.ok(['rated','partial'].includes(result.ratingStatus),`${result.ratingStatus} at ${result.dataCoveragePct}%`);assert.ok(result.score>0);
