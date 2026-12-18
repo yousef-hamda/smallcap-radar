@@ -16,7 +16,7 @@ import type {DirectoryCompany} from './directory';
 import { translateSnapshotContent } from './translation';
 import { applyFinancingRisk } from './financing-risk';
 import { derivedEvidence } from './evidence';
-import { buildSecEarningsQualityAssessment, buildSecFinancialStrengthInputs, classifySecCompanyFacts, classifySecIssuerModel } from './sec-opportunity';
+import { applySecModelResearch, buildSecEarningsQualityAssessment, buildSecFinancialStrengthInputs, classifySecCompanyFacts, classifySecIssuerModel } from './sec-opportunity';
 import { buildTechnicalTimingResearch } from './opportunity-market';
 import { secUserAgent } from './sec-user-agent';
 import {alignSnapshotFinancials} from './financial-integrity';
@@ -943,8 +943,13 @@ export async function enrichSnapshotsWithSecOpportunity(snapshots: Snapshot[], m
     const insider=await fetchInsiderPurchases(cik,new Date().toISOString(),submissions);
     await Promise.all(snapshots.map(async snapshot => {
       const stock = marketResearch?.bySymbol?.get(snapshot.symbol);
-      if (stock) attachScanMarketResearch(snapshot, stock);
+      // Evidence retrieved after the saved cutoff is rejected. The history was
+      // fetched after the row was stamped, so the split review failed for
+      // nearly every company until the cutoff moved to this acquisition.
+      if (stock) { snapshot.asOf = new Date().toISOString(); attachScanMarketResearch(snapshot, stock); }
       await attachOpportunityEarnings(snapshot, facts, undefined, marketResearch?.benchmark, stock?.source.includes('Yahoo Finance chart API') && stock.splits !== null, submissions,true,filingIndex);
+      Object.assign(snapshot, applySecModelResearch(snapshot, facts, stock?.source.includes('Yahoo Finance chart API') ? {
+        splits: stock.splits, coverageStart: stock.splitReviewCoverageStart ?? stock.history[0]?.date ?? '', coverageEnd: stock.history.at(-1)?.date ?? '', evidence: snapshot.provenance.history } : undefined));
       snapshot.insiderPurchases=insider.purchases; snapshot.insiderResearch=insider.coverage;
       if(insider.coverage.state==='complete'||insider.purchases.length){snapshot.insiderBuyValue=insider.observedPurchaseValue;snapshot.provenance.insiderBuyValue={source:'SEC ownership filings · observed code-P purchases',dependencies:insider.observedPurchaseSources,url:submissionsUrlFor(cik),periodEnd:snapshot.asOf.slice(0,10),availableAt:snapshot.asOf,retrievedAt:snapshot.asOf,currency:'USD',confidence:insider.coverage.state==='complete'?'high':'low',rightsStatus:'redistribution-permitted',tag:'Partial windows report observed buys only; no claim of complete absence.'};}
       compactTechnicalResearch(snapshot);

@@ -7,38 +7,43 @@ import {evidenceTimestamp,usableEvidence} from './evidence';
 export const INTRINSIC_POLICY = Object.freeze({version:'normalized-owner-cashflow-v3-current-period',years:5,bearReturn:.18,baseReturn:.14,bullReturn:.10,terminalGrowth:.02,maxGrowth:.15,minGrowth:-.10,earningsMultiples:[8,12,16]});
 export type IntrinsicScenario={name:'bear'|'base'|'bull';requiredReturn:number;initialGrowth:number;terminalGrowth:number;cashflowValue:number;earningsValue:number;equityValue:number;valuePerSecurity:number;upside:number;discount:number};
 export type OpportunityValuationReplayContext={schemaVersion:'opportunity-valuation-replay-v1';asOf:string;horizonMonths:number;cik:number|null;issuerCommonListingCount:number|null;securityType:string|null;listingStatus:string|null;industryModel:string|null;price:number|null;marketCap:number|null;revenue:number|null;netIncome:number|null;fcf:number|null;evSales:number|null;ps:number|null;fcfYield:number|null;splitAdjusted:boolean|null;shareCountRatio:number|null;dilution:number|null;adrRatio:Snapshot['adrRatio']|null;equityCapitalizationReview:Snapshot['equityCapitalizationReview']|null;provenance:Record<string,Provenance|null>;sourceConflicts:string[];earningsConflicts:string[];annualCandidates:NonNullable<Snapshot['opportunityResearch']>['earnings']['annual'];quarterlyCandidates:NonNullable<Snapshot['opportunityResearch']>['earnings']['quarterly']};
-export type OpportunityThesis={modelVersion:string;horizonMonths:number;probability:null;calibrationStatus:'unvalidated';valuation:{status:'available'|'unavailable';method:string;normalizedCashflow:number|null;normalizedEarnings:number|null;scenarios:IntrinsicScenario[];sources:Provenance[];gaps:string[];assumptions:typeof INTRINSIC_POLICY;replayContext?:OpportunityValuationReplayContext};sixMonthTarget:null;catalysts:Array<{id:string;date:string;title:string;status:'unreviewed';source:string}>;funding:{cash:number|null;debt:number|null;cashCurrency:string|null;debtCurrency:string|null;cashRunwayMonths:number|null;dilution:number|null};invalidation:string[];action:'research-required'|'risk-review'|'candidate-review'};
+export type OpportunityThesis={modelVersion:string;horizonMonths:number;probability:null;calibrationStatus:'unvalidated';valuation:{status:'available'|'unavailable';method:string;normalizedCashflow:number|null;normalizedEarnings:number|null;scenarios:IntrinsicScenario[];sources:Provenance[];gaps:string[];/** Aligned SEC years or the current period show no positive owner earnings: a finding, not a data gap. */nonpositiveOwnerEarnings?:boolean;assumptions:typeof INTRINSIC_POLICY;replayContext?:OpportunityValuationReplayContext};sixMonthTarget:null;catalysts:Array<{id:string;date:string;title:string;status:'unreviewed';source:string}>;funding:{cash:number|null;debt:number|null;cashCurrency:string|null;debtCurrency:string|null;cashRunwayMonths:number|null;dilution:number|null};invalidation:string[];action:'research-required'|'risk-review'|'candidate-review'};
 const median=(values:number[])=>{const sorted=[...values].sort((a,b)=>a-b),i=Math.floor(sorted.length/2);return sorted.length%2?sorted[i]:(sorted[i-1]+sorted[i])/2;};
 const finite=(value:unknown):value is number=>typeof value==='number'&&Number.isFinite(value);
 const clamp=(value:number,low:number,high:number)=>Math.min(high,Math.max(low,value));
 
+/** Share count that three statements of one SEC report agree on; see
+ * proveEquityCapitalization in sec-opportunity.ts for the rule. */
+export const PROVEN_CAPITALIZATION_SOURCE='SEC cover-page share count reconciled with statement share counts';
+
 /** A one-symbol SEC/Nasdaq directory match does not establish one economic
  * common share class: unlisted voting classes can exist. An intrinsic equity
- * ratio needs a reviewed filing disclosure and an independently observed
+ * ratio needs a reviewed filing disclosure (or the proven cover-page count) and an independently observed
  * capitalization whose implied share count agrees with that disclosure. */
 export function hasReviewedEquityCapitalization(snapshot:Snapshot):boolean {
  const review=snapshot.equityCapitalizationReview,source=review?.source;
  if(snapshot.issuerCommonListingCount!==1||!review||review.economicCommonClassCount!==1
   ||!finite(review.totalCommonShares)||review.totalCommonShares<=0
   ||!finite(snapshot.price)||snapshot.price<=0||!finite(snapshot.marketCap)||snapshot.marketCap<=0
-  ||!source||source.source!=='Reviewed SEC filing equity capitalization'
+  ||!source||!['Reviewed SEC filing equity capitalization',PROVEN_CAPITALIZATION_SOURCE].includes(source.source)
   ||!usableEvidence(source,snapshot.asOf)||!Number.isFinite(evidenceTimestamp(source.retrievedAt))
   ||evidenceTimestamp(source.retrievedAt)>evidenceTimestamp(snapshot.asOf)
   ||!source.accession||!/^\d{10}-\d{2}-\d{6}$/.test(source.accession)
-  ||!source.contentHash||!(/^[a-f0-9]{64}$/.test(source.contentHash))
+  ||(source.source!==PROVEN_CAPITALIZATION_SOURCE&&!/^[a-f0-9]{64}$/.test(source.contentHash??''))
   ||!snapshot.provenance.price||!snapshot.provenance.marketCap
   ||snapshot.provenance.price.periodEnd!==snapshot.provenance.marketCap.periodEnd
   ||snapshot.provenance.price.currency!=='USD'||snapshot.provenance.marketCap.currency!=='USD'
   ||!usableEvidence(snapshot.provenance.price,snapshot.asOf)||!usableEvidence(snapshot.provenance.marketCap,snapshot.asOf)
-  ||(evidenceTimestamp(snapshot.asOf)-evidenceTimestamp(source.periodEnd))/86_400_000>400)return false;
+  ||(evidenceTimestamp(snapshot.asOf)-evidenceTimestamp(source.periodEnd))/86_400_000>(source.source===PROVEN_CAPITALIZATION_SOURCE?200:400))return false;
  try {
   const url=new URL(source.url??'');
-  const match=url.pathname.match(/^\/Archives\/edgar\/data\/(\d+)\/(\d{18})\/.+/);
+  if(source.source===PROVEN_CAPITALIZATION_SOURCE){if(url.href!==`https://data.sec.gov/api/xbrl/companyfacts/CIK${String(snapshot.cik).padStart(10,'0')}.json`)return false;}
+  else{const match=url.pathname.match(/^\/Archives\/edgar\/data\/(\d+)\/(\d{18})\/.+/);
   // Exact canonical URL also rules out credentials, ports and URL suffixes in
   // a supplied provenance link.
   if(url.href!==`https://www.sec.gov${url.pathname}`
    ||!match||Number(match[1])!==snapshot.cik
-   ||match[2]!==source.accession.replaceAll('-',''))return false;
+   ||match[2]!==source.accession.replaceAll('-',''))return false;}
  }catch{return false;}
  const impliedShares=snapshot.marketCap/snapshot.price;
  return Math.abs(impliedShares/review.totalCommonShares-1)<=.02;
@@ -111,6 +116,7 @@ export function buildOpportunityThesis(snapshot:Snapshot,horizonMonths=6):Opport
   }
  }
  if(valid&&(normalizedCashflow!<=0||normalizedEarnings!<=0||cashflows.some(value=>value<=0)))gaps.push('Sustained positive owner cash flow and positive normalized earnings are not established; no profitable-company DCF is assigned.');
+ const nonpositiveOwnerEarnings=valid&&gaps.length>0;
  const sources=valid?[snapshot.provenance.price,snapshot.provenance.marketCap,snapshot.equityCapitalizationReview!.source,...periods.flatMap(period=>required.map(key=>period.metrics[key]!.source)),...currentSources]:[];
  let scenarios:IntrinsicScenario[]=[];
  if(!gaps.length) {
@@ -153,7 +159,7 @@ export function buildOpportunityThesis(snapshot:Snapshot,horizonMonths=6):Opport
  const catalysts=(snapshot.opportunityResearch?.secFilings?.form8KItemIndex?.items??[]).flatMap(filing=>(filing.observations??[]).filter(item=>!!item.eventDate).map(item=>({id:`${filing.accession}:${item.id}`,date:item.eventDate!,title:item.text,status:'unreviewed' as const,source:filing.url}))).slice(0,20);
  const replayKeys=['price','marketCap','revenue','netIncome','fcf','evSales','ps','fcfYield','shareCountRatio','dilution'] as const;
  const replayContext:OpportunityValuationReplayContext={schemaVersion:'opportunity-valuation-replay-v1',asOf:snapshot.asOf,horizonMonths,cik:snapshot.cik??null,issuerCommonListingCount:snapshot.issuerCommonListingCount??null,securityType:snapshot.securityType??null,listingStatus:snapshot.listingStatus??null,industryModel:snapshot.opportunityResearch?.financialStrength?.industryModel??null,price:snapshot.price??null,marketCap:snapshot.marketCap??null,revenue:snapshot.revenue??null,netIncome:snapshot.netIncome??null,fcf:snapshot.fcf??null,evSales:snapshot.evSales??null,ps:snapshot.ps??null,fcfYield:snapshot.fcfYield??null,splitAdjusted:snapshot.splitAdjusted??null,shareCountRatio:snapshot.shareCountRatio??null,dilution:snapshot.dilution??null,adrRatio:snapshot.adrRatio??null,equityCapitalizationReview:snapshot.equityCapitalizationReview??null,provenance:Object.fromEntries(replayKeys.map(key=>[key,snapshot.provenance[key]??null])),sourceConflicts:[...(snapshot.sourceConflicts??[])],earningsConflicts:[...(snapshot.opportunityResearch?.earnings?.conflicts??[])],annualCandidates:[...(snapshot.opportunityResearch?.earnings?.annual??[])],quarterlyCandidates:[...(snapshot.opportunityResearch?.earnings?.quarterly??[])]};
- return {modelVersion:INTRINSIC_POLICY.version,horizonMonths,probability:null,calibrationStatus:'unvalidated',valuation:{status:scenarios.length===3?'available':'unavailable',method:'Five-year normalized owner cash-flow sensitivity cross-checked against normalized earnings; equity-value ratios use observed capitalization, not claimed fully diluted shares.',normalizedCashflow,normalizedEarnings,scenarios,sources,gaps,assumptions:INTRINSIC_POLICY,replayContext},sixMonthTarget:null,catalysts,funding:{cash,debt,cashCurrency:snapshot.provenance.cash?.currency??null,debtCurrency:snapshot.provenance.debt?.currency??null,cashRunwayMonths:runway,dilution:hasVerifiedShareRatio(snapshot)&&finite(snapshot.dilution)?snapshot.dilution:null},invalidation:['Verify senior claims, restricted cash, diluted capitalization and security terms before treating modeled equity value as investable.','Invalidate the thesis if filings contradict the normalized cash flow or financing cannot cover the research horizon.','Intrinsic scenarios are not six-month price targets; no probability is calibrated.'],action:risk?'risk-review':base&&bear&&base.upside>=.5&&bear.upside>=0?'candidate-review':'research-required'};
+ return {modelVersion:INTRINSIC_POLICY.version,horizonMonths,probability:null,calibrationStatus:'unvalidated',valuation:{status:scenarios.length===3?'available':'unavailable',method:'Five-year normalized owner cash-flow sensitivity cross-checked against normalized earnings; equity-value ratios use observed capitalization, not claimed fully diluted shares.',normalizedCashflow,normalizedEarnings,scenarios,sources,gaps,...(nonpositiveOwnerEarnings?{nonpositiveOwnerEarnings}:{}),assumptions:INTRINSIC_POLICY,replayContext},sixMonthTarget:null,catalysts,funding:{cash,debt,cashCurrency:snapshot.provenance.cash?.currency??null,debtCurrency:snapshot.provenance.debt?.currency??null,cashRunwayMonths:runway,dilution:hasVerifiedShareRatio(snapshot)&&finite(snapshot.dilution)?snapshot.dilution:null},invalidation:['Verify senior claims, restricted cash, diluted capitalization and security terms before treating modeled equity value as investable.','Invalidate the thesis if filings contradict the normalized cash flow or financing cannot cover the research horizon.','Intrinsic scenarios are not six-month price targets; no probability is calibrated.'],action:risk?'risk-review':base&&bear&&base.upside>=.5&&bear.upside>=0?'candidate-review':'research-required'};
 }
 
 export function intrinsicValuationGrade(thesis:OpportunityThesis) {

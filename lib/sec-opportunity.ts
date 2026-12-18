@@ -1,7 +1,11 @@
-import type { Provenance } from './engine';
+import type { EquityCapitalizationReview, Provenance, Snapshot } from './engine';
 import type { EarningsPeriod, EarningsQualityAssessment, FinancialStrengthAssessment, SourcedValue } from './opportunity-scoring';
-import { REVENUE_TAGS, reportedBorrowings,observations,latestInstant,AGGREGATE_BORROWING_TAGS,CURRENT_BORROWING_TAGS,NONCURRENT_BORROWING_TAGS } from './sec';
+import { REVENUE_TAGS, COST_OF_REVENUE_TAGS, reportedBorrowings,observations,latestInstant,AGGREGATE_BORROWING_TAGS,CURRENT_BORROWING_TAGS,NONCURRENT_BORROWING_TAGS } from './sec';
 import { isOpportunityProvenanceValid } from './opportunity-engine';
+import { PROVEN_CAPITALIZATION_SOURCE } from './opportunity-thesis';
+import { modelFactsSource, relativeChange } from './opportunity-metrics';
+import { hasVerifiedShareRatio, reviewShareSplits } from './research';
+import { businessKindForSic, sicFromEvidenceTag, type BusinessKind } from './sector-models';
 
 type SecRow = { start?: string; end?: string; val?: number; filed?: string; form?: string; accn?: string };
 type FactRow = SecRow & { start: string; end: string; val: number; filed: string; form: string; tag: string; unit: string; priority: number };
@@ -531,4 +535,306 @@ export function buildSecEarningsQualityAssessment(
     conflicts: [...new Set(conflicts)],
     limitations,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Compact, period-aligned facts for the sector rating models.
+
+const DEPRECIATION_TAGS = ['DepreciationDepletionAndAmortization', 'DepreciationAndAmortization', 'DepreciationAmortizationAndAccretionNet', 'Depreciation', 'DepreciationAndAmortisationExpense'];
+const FLOW_TAGS = {
+  netIncome: ['NetIncomeLoss', 'ProfitLoss', 'NetIncomeLossAvailableToCommonStockholdersBasic', 'ProfitLossAttributableToOwnersOfParent'],
+  operatingIncome: METRICS.operatingIncome,
+  pretaxIncome: ['IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest', 'IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments', 'ProfitLossBeforeTax'],
+  grossProfit: METRICS.grossProfit,
+  costOfRevenue: [...COST_OF_REVENUE_TAGS, 'CostOfSales'],
+  operatingCashFlow: METRICS.operatingCashFlow,
+  interestExpense: [...INTEREST_TAGS, 'InterestExpenseOperating'],
+  depreciation: DEPRECIATION_TAGS,
+  saleGains: ['GainLossOnSaleOfProperties', 'GainsLossesOnSalesOfInvestmentRealEstate', 'GainLossOnDispositionOfRealEstateDiscontinuedOperations', 'GainLossOnSaleOfPropertyPlantEquipment', 'GainLossOnDispositionOfAssets1', 'GainLossOnDispositionOfAssets'],
+  dividends: ['PaymentsOfDividendsCommonStock', 'PaymentsOfDividends', 'PaymentsOfOrdinaryDividends', 'DividendsPaidClassifiedAsFinancingActivities'],
+  netInterestIncome: ['InterestIncomeExpenseNet'],
+  noninterestIncome: ['NoninterestIncome'],
+  provision: ['ProvisionForLoanLeaseAndOtherLosses', 'ProvisionForLoanAndLeaseLosses', 'FinancingReceivableCreditLossExpenseReversal', 'FinancingReceivableExcludingAccruedInterestCreditLossExpenseReversal', 'ProvisionForLoanLossesExpensed', 'CreditLossExpenseReversal'],
+  totalExpenses: ['BenefitsLossesAndExpenses', 'CostsAndExpenses'],
+} as const satisfies Record<string, readonly string[]>;
+// Capital spending is split across industry-specific concepts. The largest one
+// is used, so a narrow line cannot make free cash flow look better.
+const CAPEX_TAGS = [...METRICS.capitalExpenditure, 'PaymentsToAcquireProductiveAssets', 'PaymentsToAcquireOilAndGasPropertyAndEquipment', 'PaymentsToExploreAndDevelopOilAndGasProperties', 'PaymentsToAcquireOtherPropertyPlantAndEquipment', 'PaymentsForCapitalImprovements'];
+const INSTANT_TAGS = {
+  assets: ['Assets'],
+  equity: ['StockholdersEquity', 'EquityAttributableToOwnersOfParent', 'StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest', 'Equity'],
+  totalEquity: ['StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest', 'Equity', 'StockholdersEquity'],
+  minorityInterest: ['MinorityInterest', 'NoncontrollingInterests', 'RedeemableNoncontrollingInterestEquityCarryingAmount'],
+  preferredEquity: ['PreferredStockValue', 'PreferredStockValueOutstanding'],
+  liabilities: ['Liabilities'],
+  currentAssets: ['AssetsCurrent', 'CurrentAssets'],
+  currentLiabilities: ['LiabilitiesCurrent', 'CurrentLiabilities'],
+  longTermDebt: ['LongTermDebtNoncurrent', 'LongTermDebtAndCapitalLeaseObligations', 'LongTermDebt', 'BorrowingsNoncurrent', 'LongtermBorrowings'],
+  cash: CASH_TAGS,
+  shortTermInvestments: ['ShortTermInvestments', 'MarketableSecuritiesCurrent', 'AvailableForSaleSecuritiesDebtSecuritiesCurrent', 'DebtSecuritiesAvailableForSaleCurrent', 'HeldToMaturitySecuritiesCurrent'],
+  deposits: ['Deposits', 'DepositsFromCustomers'],
+  loans: ['FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss', 'LoansAndLeasesReceivableNetReportedAmount', 'FinancingReceivableAfterAllowanceForCreditLoss', 'LoansAndLeasesReceivableNetOfDeferredIncome', 'FinancingReceivableExcludingAccruedInterestBeforeAllowanceForCreditLoss', 'NotesReceivableNet', 'LoansAndAdvancesToCustomers'],
+} as const satisfies Record<string, readonly string[]>;
+/** Contract revenue is only a small part of the revenue of a bank, insurer,
+ * lessor or utility, so their reported total comes first. */
+const TOTAL_REVENUE_TAGS = ['Revenues', 'RevenuesNetOfInterestExpense', 'RegulatedAndUnregulatedOperatingRevenue', 'ElectricUtilityRevenue', 'RealEstateRevenueNet', 'Revenue', ...REVENUE_TAGS];
+
+export type ModelFactId = keyof typeof FLOW_TAGS | keyof typeof INSTANT_TAGS | 'revenue' | 'capex' | 'debt';
+export type SecModelFacts = {
+  version: 'sec-model-facts-v1'; cik: number; unit: string;
+  /** Every flow covers start..end and every balance is dated `end`. */
+  basis: 'ttm' | 'annual'; start: string; end: string; priorEnd?: string;
+  availableAt: string; retrievedAt: string;
+  current: Partial<Record<ModelFactId, number>>; prior: Partial<Record<ModelFactId, number>>;
+  tags: Partial<Record<ModelFactId, string>>;
+  /** Latest standalone quarter (or year for annual-only filers) against the same period a year earlier. */
+  result?: { basis: 'quarter' | 'annual'; end: string; priorEnd: string; netIncome: number; priorNetIncome: number; tag: string; availableAt: string };
+  /** Up to three latest fiscal years of net income from one concept. */
+  annualNetIncome: Array<{ end: string; value: number }>;
+  /** Undimensioned cover-page count; companies with several classes usually have none. */
+  coverShares?: { value: number; end: string; filed: string; accession: string };
+  conflicts: string[];
+};
+type Cell = { value: number; tag: string; filed: string };
+type ModelRow = { start?: string; end: string; val: number; filed: string; form: string; accn: string };
+
+/** Extract one aligned window (trailing twelve months when the year-to-date
+ * bridge is complete, otherwise the fiscal year) and the same window a year
+ * earlier. A fact that does not exist for that exact window stays missing. */
+export function buildSecModelFacts(cik: number, payload: unknown, asOf: string, retrievedAt: string, kind: BusinessKind = 'operating'): SecModelFacts | null {
+  if (classifySecCompanyFacts(payload, cik) !== 'retrieved' || !Number.isFinite(Date.parse(asOf)) || !Number.isFinite(Date.parse(retrievedAt)) || Date.parse(retrievedAt) > Date.parse(asOf)) return null;
+  const facts = (payload as any).facts, cutoff = Date.parse(asOf), conflicts = new Set<string>(), cache = new Map<string, ModelRow[]>();
+  const raw = (tag: string, unit: string): ModelRow[] => {
+    const key = `${tag}|${unit}`, known = cache.get(key);
+    if (known) return known;
+    const rows = ['us-gaap', 'ifrs-full', 'dei'].flatMap(namespace => {
+      const list = facts?.[namespace]?.[tag]?.units?.[unit];
+      return Array.isArray(list) ? list.filter((row: any) => Number.isFinite(row?.val) && validDate(row.end) && validDate(row.filed) && typeof row.form === 'string' && typeof row.accn === 'string'
+        && (row.start === undefined || row.start === null || (validDate(row.start) && row.start < row.end))
+        && Date.parse(row.end) <= cutoff && row.filed >= row.end && Date.parse(`${row.filed}T23:59:59Z`) <= cutoff) as ModelRow[] : [];
+    });
+    cache.set(key, rows);
+    return rows;
+  };
+  // The newest filing that states a period wins; two values inside one filing
+  // cannot be resolved here, so the fact is dropped.
+  const newest = (rows: ModelRow[], tag: string): (Cell & { row: ModelRow }) | null => {
+    if (!rows.length) return null;
+    const row = rows.reduce((best, item) => item.filed > best.filed || (item.filed === best.filed && item.accn > best.accn) ? item : best);
+    if (rows.some(item => item.accn === row.accn && item.val !== row.val)) { conflicts.add(`${tag}: two values for ${row.end} in ${row.accn}`); return null; }
+    return { value: row.val, tag, filed: row.filed, row };
+  };
+  const units = new Map<string, string>();
+  for (const namespace of ['us-gaap', 'ifrs-full']) for (const unit of Object.keys(facts?.[namespace]?.Assets?.units ?? {})) if (/^[A-Z]{3}$/.test(unit)) {
+    const end = raw('Assets', unit).reduce((latest, row) => row.end > latest ? row.end : latest, '');
+    if (end > (units.get(unit) ?? '')) units.set(unit, end);
+  }
+  const unit = [...units].sort((a, b) => b[1].localeCompare(a[1]) || Number(b[0] === 'USD') - Number(a[0] === 'USD') || a[0].localeCompare(b[0]))[0]?.[0];
+  if (!unit) return null;
+  const span = (row: ModelRow) => row.start ? daysBetween(row.start, row.end) : 0;
+  const annualRow = (tag: string, end: string) => newest(raw(tag, unit).filter(row => row.end === end && span(row) >= 345 && span(row) <= 380), tag);
+  /** annual + current year-to-date − prior year-to-date, all from one concept. */
+  const windowFlow = (tag: string, end: string, annualOnly = false): Cell | null => {
+    const annual = annualRow(tag, end);
+    if (annual || annualOnly) return annual;
+    const rows = raw(tag, unit);
+    const partial = rows.filter(row => row.end === end && span(row) >= 55 && span(row) < 345).sort((a, b) => span(b) - span(a));
+    for (const length of new Set(partial.map(span))) {
+      const current = newest(partial.filter(row => span(row) === length), tag);
+      if (!current) continue;
+      const yearEnd = rows.filter(row => span(row) >= 345 && span(row) <= 380 && Math.abs(daysBetween(row.end, current.row.start!) - 1) <= 6).map(row => row.end).sort().at(-1);
+      const year = yearEnd ? annualRow(tag, yearEnd) : null;
+      const before = newest(rows.filter(row => row.start && Math.abs(daysBetween(row.start, current.row.start!) - 365) <= 10 && Math.abs(span(row) - length) <= 10 && row.end < end), tag);
+      if (year && before) return { value: year.value + current.value - before.value, tag, filed: [year.filed, current.filed, before.filed].sort().at(-1)! };
+    }
+    return null;
+  };
+  const instant = (tag: string, end: string) => newest(raw(tag, unit).filter(row => !row.start && row.end === end), tag);
+  const first = (tags: readonly string[], read: (tag: string) => Cell | null): Cell | null => { for (const tag of tags) { const cell = read(tag); if (cell) return cell; } return null; };
+  const collect = (end: string, annualOnly: boolean) => {
+    const cells: Partial<Record<ModelFactId, Cell>> = {};
+    const set = (id: ModelFactId, cell: Cell | null) => { if (cell) cells[id] = cell; };
+    for (const [id, tags] of Object.entries(FLOW_TAGS)) set(id as ModelFactId, first(tags, tag => windowFlow(tag, end, annualOnly)));
+    set('revenue', first(kind === 'operating' || kind === 'unclassified' ? [...REVENUE_TAGS, 'RevenuesNetOfInterestExpense'] : TOTAL_REVENUE_TAGS, tag => windowFlow(tag, end, annualOnly)));
+    const capex = [...new Set(CAPEX_TAGS)].map(tag => windowFlow(tag, end, annualOnly)).filter((cell): cell is Cell => !!cell);
+    if (capex.length) set('capex', capex.reduce((largest, cell) => Math.abs(cell.value) > Math.abs(largest.value) ? cell : largest));
+    for (const [id, tags] of Object.entries(INSTANT_TAGS)) set(id as ModelFactId, first(tags, tag => instant(tag, end)));
+    return cells;
+  };
+  const ends = [...new Set(FLOW_TAGS.netIncome.flatMap(tag => raw(tag, unit).filter(row => span(row) >= 55).map(row => row.end)))].filter(end => raw('Assets', unit).some(row => !row.start && row.end === end)).sort();
+  const annualEnds = [...new Set(FLOW_TAGS.netIncome.flatMap(tag => raw(tag, unit).filter(row => span(row) >= 345 && span(row) <= 380).map(row => row.end)))].sort();
+  const latestEnd = ends.at(-1), latestAnnual = annualEnds.at(-1);
+  const windows = [...new Set([latestEnd, latestAnnual])].filter((end): end is string => !!end).map(end => ({ end, basis: annualEnds.includes(end) ? 'annual' as const : 'ttm' as const, cells: collect(end, false) })).filter(item => item.cells.netIncome || item.cells.operatingCashFlow);
+  // Prefer the newest window unless it would lose a material share of the facts.
+  const chosen = windows.length === 2 && Object.keys(windows[0].cells).length < Object.keys(windows[1].cells).length - 3 ? windows[1] : windows[0];
+  if (!chosen) return null;
+  const { end, basis, cells } = chosen;
+  const borrowing = reportedBorrowings(facts, asOf, unit);
+  if (borrowing && borrowing.end === end) cells.debt = { value: borrowing.val, tag: borrowing.method.slice(0, 200), filed: borrowing.filed };
+  const near = (candidates: string[]) => candidates.filter(item => Math.abs(daysBetween(item, end) - 365) <= 12).sort((a, b) => Math.abs(daysBetween(a, end) - 365) - Math.abs(daysBetween(b, end) - 365))[0];
+  const priorEnd = near(basis === 'annual' ? annualEnds : ends);
+  const before = priorEnd ? collect(priorEnd, false) : {};
+  // A comparison is meaningful only inside one concept.
+  for (const id of Object.keys(before) as ModelFactId[]) if (cells[id] && before[id]!.tag !== cells[id]!.tag) {
+    const tag = cells[id]!.tag, same = id in INSTANT_TAGS ? instant(tag, priorEnd!) : windowFlow(tag, priorEnd!);
+    if (same) before[id] = same; else delete before[id];
+  }
+  const incomeTag = cells.netIncome?.tag;
+  const annualNetIncome = incomeTag ? annualEnds.flatMap(date => { const cell = annualRow(incomeTag, date); return cell ? [{ end: date, value: cell.value }] : []; }).slice(-3) : [];
+  const used = [...Object.values(cells), ...Object.values(before)];
+  const result = latestResult(tag => raw(tag, unit), newest, span);
+  const cover = coverPageShares(facts, raw, newest);
+  return {
+    version: 'sec-model-facts-v1', cik, unit, basis, start: nextDay(new Date(Date.parse(`${end}T00:00:00Z`) - 365 * 86_400_000).toISOString().slice(0, 10)), end, ...(priorEnd ? { priorEnd } : {}),
+    availableAt: `${used.map(cell => cell.filed).sort().at(-1)}T23:59:59Z`, retrievedAt,
+    current: Object.fromEntries(Object.entries(cells).map(([id, cell]) => [id, cell.value])), prior: Object.fromEntries(Object.entries(before).map(([id, cell]) => [id, cell.value])),
+    tags: Object.fromEntries(Object.entries(cells).map(([id, cell]) => [id, cell.tag])),
+    annualNetIncome, ...(result ? { result } : {}), ...(cover ? { coverShares: cover } : {}), conflicts: [...conflicts].slice(0, 12),
+  };
+}
+
+/** Net income of the latest standalone quarter against the same quarter a year
+ * earlier. Fiscal Q4 is the year less nine months. Filers without quarterly
+ * facts are compared year on year and say so. */
+function latestResult(raw: (tag: string) => ModelRow[], newest: (rows: ModelRow[], tag: string) => (Cell & { row: ModelRow }) | null, span: (row: ModelRow) => number): SecModelFacts['result'] {
+  let best: NonNullable<SecModelFacts['result']> | undefined;
+  for (const tag of FLOW_TAGS.netIncome) {
+    const rows = raw(tag);
+    const at = (end: string, low: number, high: number) => newest(rows.filter(row => row.end === end && span(row) >= low && span(row) <= high), tag);
+    const quarter = (end: string): Cell | null => {
+      const direct = at(end, 75, 105);
+      if (direct) return direct;
+      const year = at(end, 345, 380);
+      const nineEnd = year && rows.filter(row => row.start === year.row.start && span(row) >= 250 && span(row) <= 290).map(row => row.end).sort().at(-1);
+      const nine = nineEnd ? at(nineEnd, 250, 290) : null;
+      return year && nine ? { value: year.value - nine.value, tag, filed: year.filed > nine.filed ? year.filed : nine.filed } : null;
+    };
+    for (const basis of ['quarter', 'annual'] as const) {
+      const read = basis === 'quarter' ? quarter : (end: string) => at(end, 345, 380);
+      const end = [...new Set(rows.map(row => row.end))].sort().reverse().slice(0, 4).find(item => read(item));
+      const priorEnd = end && [...new Set(rows.map(row => row.end))].find(item => Math.abs(daysBetween(item, end) - 365) <= 12 && read(item));
+      if (!end || !priorEnd) continue;
+      if (best && (best.end > end || (best.end === end && best.basis === 'quarter'))) continue;
+      const now = read(end)!, prior = read(priorEnd)!;
+      best = { basis, end, priorEnd, netIncome: now.value, priorNetIncome: prior.value, tag, availableAt: `${[now.filed, prior.filed].sort().at(-1)}T23:59:59Z` };
+    }
+  }
+  return best;
+}
+
+const COVER_TAG = 'EntityCommonStockSharesOutstanding';
+const PERIODIC_FORMS = new Set(['10-K', '10-K/A', '10-KT', '10-Q', '10-Q/A', '20-F', '20-F/A', '40-F', '40-F/A']);
+
+/** The undimensioned cover-page count of the newest periodic report. Company
+ * Facts drops per-class values, so a newest report without this fact usually
+ * means several share classes: an older count must not stand in for it. */
+function coverPageShares(facts: any, raw: (tag: string, unit: string) => ModelRow[], newest: (rows: ModelRow[], tag: string) => (Cell & { row: ModelRow }) | null): SecModelFacts['coverShares'] {
+  const reports = ['Assets', 'StockholdersEquity', 'Equity'].flatMap(tag => ['us-gaap', 'ifrs-full'].flatMap(namespace => Object.keys(facts?.[namespace]?.[tag]?.units ?? {}).flatMap(unit => raw(tag, unit)))).filter(row => PERIODIC_FORMS.has(row.form));
+  const latest = reports.reduce<ModelRow | null>((best, row) => !best || row.filed > best.filed || (row.filed === best.filed && row.accn > best.accn) ? row : best, null);
+  const rows = raw(COVER_TAG, 'shares').filter(row => latest && row.accn === latest.accn);
+  const cell = rows.length ? newest(rows, COVER_TAG) : null;
+  return cell && cell.value > 0 && new Set(rows.map(row => row.val)).size === 1 ? { value: cell.value, end: cell.row.end, filed: cell.filed, accession: cell.row.accn } : undefined;
+}
+
+/** Prove that the cover-page count is the whole common equity, or return null.
+ * A company with an unlisted class can look single-class here because Company
+ * Facts silently omits per-class facts, so three independent statements of the
+ * same report have to agree:
+ *  1. one undimensioned cover count on the newest 10-K/10-Q;
+ *  2. the balance-sheet count (all classes) within 2%, or, when that line is
+ *     split by class and therefore absent, the basic weighted-average count
+ *     behind reported EPS within 2%;
+ *  3. no material outside owners of the operating business (an Up-C structure
+ *     reports them as noncontrolling interest above 2% of equity).
+ * The evaluator still requires the vendor capitalization to imply the same
+ * count within 2% and a single listed common class. */
+export function proveEquityCapitalization(cik: number, payload: unknown, facts: SecModelFacts | null, asOf: string, retrievedAt: string): EquityCapitalizationReview | null {
+  const cover = facts?.coverShares;
+  if (!cover || facts!.cik !== cik || !/^\d{10}-\d{2}-\d{6}$/.test(cover.accession) || daysBetween(cover.end, asOf.slice(0, 10)) > 200) return null;
+  const rows = (tag: string) => { const list = (payload as any)?.facts?.['us-gaap']?.[tag]?.units?.shares; return Array.isArray(list) ? list.filter((row: any) => row?.accn === cover.accession && Number.isFinite(row.val) && row.val > 0 && validDate(row.end)) : []; };
+  const newestValue = (list: any[]) => { const end = list.map(row => row.end).sort().at(-1), at = list.filter(row => row.end === end); const values = new Set(at.map(row => row.val)); return values.size === 1 ? at[0].val as number : null; };
+  const balanceRows = rows('CommonStockSharesOutstanding').filter((row: any) => !row.start), quarterRows = rows('WeightedAverageNumberOfSharesOutstandingBasic').filter((row: any) => validDate(row.start) && daysBetween(row.start, row.end) <= 105);
+  const averageRows = quarterRows.length ? quarterRows : rows('WeightedAverageNumberOfSharesOutstandingBasic').filter((row: any) => validDate(row.start));
+  const balance = balanceRows.length ? newestValue(balanceRows) : null, average = averageRows.length ? newestValue(averageRows) : null;
+  if ((balanceRows.length && balance === null) || (averageRows.length && average === null)) return null;
+  const gap = (value: number) => Math.abs(cover.value / value - 1);
+  if (balance !== null ? gap(balance) > .02 || (average !== null && gap(average) > .1) : average === null || gap(average) > .02) return null;
+  const { equity, minorityInterest, totalEquity } = facts!.current, outside = Math.max(minorityInterest ?? 0, (totalEquity ?? 0) - (equity ?? totalEquity ?? 0));
+  if (!(Number(equity) > 0) || outside > .02 * equity!) return null;
+  return { economicCommonClassCount: 1, totalCommonShares: cover.value, source: { source: PROVEN_CAPITALIZATION_SOURCE, url: `https://data.sec.gov/api/xbrl/companyfacts/CIK${String(cik).padStart(10, '0')}.json`,
+    accession: cover.accession, tag: `dei:${COVER_TAG} = ${balance !== null ? 'balance-sheet count' : 'basic weighted-average count'} within 2%; noncontrolling interest within 2% of equity`,
+    periodEnd: cover.end, availableAt: `${cover.filed}T23:59:59Z`, retrievedAt, rightsStatus: 'redistribution-permitted', confidence: 'medium' } };
+}
+
+/** Share counts about one year apart from one concept, as a raw ratio. Cover
+ * counts are preferred because later filings never restate them for a split. */
+export function secAnnualShareChange(cik: number, payload: unknown, asOf: string, retrievedAt: string): { ratio: number; source: Provenance } | null {
+  const cutoff = Date.parse(asOf);
+  for (const [namespace, tag] of [['dei', COVER_TAG], ['us-gaap', 'CommonStockSharesOutstanding'], ['ifrs-full', 'NumberOfSharesOutstanding']] as const) {
+    const list = (payload as any)?.facts?.[namespace]?.[tag]?.units?.shares;
+    if (!Array.isArray(list)) continue;
+    // The first filing that states a date holds the count as it was then.
+    const byEnd = new Map<string, any>();
+    for (const row of list) if (!row?.start && Number.isFinite(row?.val) && row.val > 0 && validDate(row.end) && validDate(row.filed) && row.filed >= row.end && Date.parse(`${row.filed}T23:59:59Z`) <= cutoff && typeof row.accn === 'string') {
+      const known = byEnd.get(row.end);
+      if (!known || row.filed < known.filed) byEnd.set(row.end, row);
+      else if (row.accn === known.accn && row.val !== known.val) byEnd.set(row.end, { ...known, conflict: true });
+    }
+    const rows = [...byEnd.values()].filter(row => !row.conflict).sort((a, b) => b.end.localeCompare(a.end)), current = rows[0];
+    if (!current || daysBetween(current.end, asOf.slice(0, 10)) > 400) continue;
+    const prior = rows.filter(row => Math.abs(daysBetween(row.end, current.end) - 365) <= 50).sort((a, b) => Math.abs(daysBetween(a.end, current.end) - 365) - Math.abs(daysBetween(b.end, current.end) - 365))[0];
+    if (!prior) continue;
+    const base = { url: `https://data.sec.gov/api/xbrl/companyfacts/CIK${String(cik).padStart(10, '0')}.json`, retrievedAt, rightsStatus: 'redistribution-permitted' as const, scope: 'consolidated', tag };
+    const observation = (row: any): Provenance => ({ ...base, source: 'SEC EDGAR Company Facts (official)', periodEnd: row.end, availableAt: `${row.filed}T23:59:59Z`, accession: row.accn, confidence: 'high' });
+    return { ratio: current.val / prior.val, source: { ...base, source: 'SEC reported share ratio; corporate actions unverified', periodStart: prior.end, periodEnd: current.end,
+      availableAt: `${[current.filed, prior.filed].sort().at(-1)}T23:59:59Z`, accession: current.accn, tag: `${tag} current / about one year earlier`, confidence: 'low', dependencies: [observation(current), observation(prior)] } };
+  }
+  return null;
+}
+
+export type SplitEventHistory = { splits: { date: string; factor: number }[] | null; coverageStart: string; coverageEnd: string; evidence: Provenance };
+
+/** Attach everything the rating models need from one issuer's SEC payload. It
+ * only adds dated SEC observations; it never fills a gap with an estimate. */
+export function applySecModelResearch(snapshot: Snapshot, payload: unknown, history?: SplitEventHistory): Snapshot {
+  const cik = Number(snapshot.cik), asOf = snapshot.asOf, retrievedAt = snapshot.provenance.industryModel?.retrievedAt ?? asOf;
+  if (!snapshot.opportunityResearch || classifySecCompanyFacts(payload, cik) !== 'retrieved') return snapshot;
+  let next: Snapshot = { ...snapshot, provenance: { ...snapshot.provenance }, opportunityResearch: { ...snapshot.opportunityResearch } };
+  // Only a one-year interval is comparable between companies; the newest two
+  // counts can be a few weeks apart. The split review itself is unchanged, and
+  // an interval it cannot verify leaves the previous observation in place.
+  const annualShares = secAnnualShareChange(cik, payload, asOf, retrievedAt);
+  if (annualShares && history) {
+    const raw: Snapshot = { ...next, shareCountRatio: annualShares.ratio, dilution: annualShares.ratio - 1, splitAdjusted: false, provenance: { ...next.provenance, shareCountRatio: annualShares.source, dilution: annualShares.source } };
+    const reviewed = reviewShareSplits(raw, history.splits, history.coverageStart, history.coverageEnd, history.evidence);
+    if (hasVerifiedShareRatio(reviewed)) next = reviewed;
+    else if (!hasVerifiedShareRatio(next)) next = raw;
+  }
+  const facts = buildSecModelFacts(cik, payload, asOf, retrievedAt, businessKindForSic(sicFromEvidenceTag(next.provenance.industryModel?.tag)));
+  if (!facts) return next;
+  next.opportunityResearch!.modelFacts = facts;
+  const { current, prior } = facts, has = (...values: Array<number | undefined>) => values.every(value => Number.isFinite(value));
+  const write = (key: 'grossMargin' | 'revenueGrowth' | 'operatingMarginTrend', value: number, ids: ModelFactId[]) => {
+    if (next[key] == null && Number.isFinite(value)) { next[key] = value; next.provenance[key] = modelFactsSource(facts, ids); }
+  };
+  if (has(current.revenue) && current.revenue! > 0) {
+    if (has(current.grossProfit)) write('grossMargin', current.grossProfit! / current.revenue!, ['grossProfit', 'revenue']);
+    else if (has(current.costOfRevenue)) write('grossMargin', 1 - current.costOfRevenue! / current.revenue!, ['costOfRevenue', 'revenue']);
+    if (has(prior.revenue) && prior.revenue! > 0) {
+      write('revenueGrowth', current.revenue! / prior.revenue! - 1, ['revenue']);
+      if (has(current.operatingIncome, prior.operatingIncome)) write('operatingMarginTrend', current.operatingIncome! / current.revenue! - prior.operatingIncome! / prior.revenue!, ['operatingIncome', 'revenue']);
+    }
+  }
+  if (facts.result && !next.lastEarningsStatus) {
+    const change = relativeChange(facts.result.netIncome, facts.result.priorNetIncome);
+    next.lastEarningsStatus = change > .02 ? 'إيجابي' : change < -.02 ? 'سلبي' : 'مختلط';
+    next.provenance.lastEarningsStatus = { ...modelFactsSource(facts), source: 'SEC net income · year-over-year comparison', periodStart: undefined, periodEnd: facts.result.end, availableAt: facts.result.availableAt,
+      tag: `${facts.result.basis === 'quarter' ? 'الربع المنتهي' : 'السنة المنتهية'} ${facts.result.end} مقابل ${facts.result.priorEnd} من SEC؛ ليست مقارنة بتوقعات المحللين` };
+    delete next.provenance.lastEarningsStatus.periodStart;
+  }
+  if (!next.equityCapitalizationReview && next.securityType === 'common') {
+    const review = proveEquityCapitalization(cik, payload, facts, asOf, retrievedAt);
+    if (review) next.equityCapitalizationReview = review;
+  }
+  return next;
 }

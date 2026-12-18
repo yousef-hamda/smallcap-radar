@@ -61,6 +61,10 @@ export function reviewShareSplits(snapshot:Snapshot,events:{date:string;factor:n
   if(unique.has(event.date)&&unique.get(event.date)!==event.factor)return snapshot;
   unique.set(event.date,event.factor);
  }
+ // A count dated before a split but filed after it may already be restated.
+ // Whether the filer did so is unknown, so the interval stays unreviewed.
+ for(const observation of shares.dependencies??[])for(const [date,value] of unique)
+  if(value!==1&&date>observation.periodEnd&&Date.parse(`${date}T00:00:00Z`)<=Date.parse(observation.availableAt))return snapshot;
  let factor=1;
  for(const [date,value] of unique)if(Date.parse(date)>start&&Date.parse(date)<=end)factor*=value;
  const ratio=snapshot.shareCountRatio!/factor;

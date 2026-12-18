@@ -1,7 +1,10 @@
+import {CURVES,RATING_MODELS} from './sector-models';
+import {ratingStatusForCoverage} from './rating-status';
+
 /** Single shared contract for the unified opportunity category. */
 export const OPPORTUNITY_SPEC = {
   id: 'UNIFIED_OPPORTUNITY',
-  version: '1.5.6-market-signal-edge-cases',
+  version: '2.0.0-sector-models',
   defaultHorizonMonths: 6,
   inventoryPolicy:'complete-official-files-plus-unconfirmed-tracked-listings',
   supportedExchanges:['Nasdaq','NYSE','NYSE American','NYSE Arca','Cboe BZX','IEX','Texas Stock Exchange'],
@@ -14,7 +17,11 @@ export const OPPORTUNITY_SPEC = {
   // Evidence coverage is disclosed separately from complete mathematical ranking.
   minimumEvidenceCoverage: 100,
   rankingPolicy: 'all-listings-numeric-grade' as const,
-  missingComponentGrade: 0,
+  // The score is the weighted grade of the inputs observed for a listing, out of
+  // the inputs obtainable for its kind of company. A missing input lowers data
+  // coverage; below the published minimum there is no score at all.
+  missingComponentPolicy: 'excluded-and-counted-against-coverage' as const,
+  peerGradeShare: 0.5,
   tieBreak: 'symbol-ascending' as const,
   requiredRankedFactors: [
     'valuation',
@@ -41,11 +48,57 @@ export const OPPORTUNITY_SPEC = {
 export type OpportunityFactorId = (typeof OPPORTUNITY_SPEC.factors)[number]['id'];
 export type OpportunityRiskTolerance = 'low' | 'medium' | 'high';
 
+/** Security types that are a claim on something other than one company's common
+ * equity. A company grade would describe a different instrument. */
+export const NOT_RATED_SECURITY_TYPES:ReadonlySet<string>=new Set(['warrant','right','unit','preferred','debt','fund']);
+
+let specHash='';
+/** Identity of the whole rubric: weights, model tables and grading curves. */
 export function opportunitySpecHash() {
+  if (specHash) return specHash;
   let hash = 2166136261;
-  for (const character of JSON.stringify(OPPORTUNITY_SPEC)) {
+  for (const character of JSON.stringify([OPPORTUNITY_SPEC, RATING_MODELS, CURVES])) {
     hash ^= character.charCodeAt(0);
     hash = Math.imul(hash, 16777619);
   }
-  return (hash >>> 0).toString(16);
+  return specHash = (hash >>> 0).toString(16);
+}
+
+type WeightedFactor = { weight: number; counted?: boolean; modelInputCoveragePct: number };
+const units = (value: number) => Math.round(value * 100);
+
+/** Share of the obtainable weight that was observed, rounded down so rounding
+ * can never lift a listing into a higher status. */
+export function opportunityDataCoverage(factors: readonly WeightedFactor[]) {
+  const counted = factors.filter(factor => factor.counted), total = counted.reduce((sum, factor) => sum + factor.weight, 0);
+  return total ? Math.floor(counted.reduce((sum, factor) => sum + factor.weight * units(factor.modelInputCoveragePct), 0) / total + 1e-9) / 100 : 0;
+}
+
+/** Percent of the final score carried by each factor: its spec weight times its
+ * observed share. Whole hundredths that always add up to exactly 100. */
+export function opportunityEffectiveWeights(factors: readonly WeightedFactor[]): number[] {
+  const raw = factors.map(factor => factor.counted ? factor.weight * units(factor.modelInputCoveragePct) : 0), total = raw.reduce((sum, value) => sum + value, 0);
+  if (!total) return factors.map(() => 0);
+  const exact = raw.map(value => value * 10_000 / total), result = exact.map(Math.floor);
+  const order = exact.map((value, index) => ({ index, rest: value - Math.floor(value) })).sort((a, b) => b.rest - a.rest || a.index - b.index);
+  for (let left = 10_000 - result.reduce((sum, value) => sum + value, 0), next = 0; left > 0; left -= 1, next += 1) result[order[next].index] += 1;
+  return result.map(value => value / 100);
+}
+
+/** Points of one factor in hundredths; the score is their exact sum. */
+export function opportunityFactorPoints(score: number, effectiveWeight: number) { return Math.round(units(score) * units(effectiveWeight) / 1000) / 100; }
+export function opportunityPointsTotal(factors: ReadonlyArray<{ points: number }>) { return factors.reduce((sum, factor) => sum + units(factor.points), 0) / 100; }
+
+/** Recompute a saved rating from its own factors. Screens use this instead of
+ * trusting a stored total; it needs no snapshot and no rubric tables. */
+export function ratingArithmeticValid(value: { score: number; ratingStatus?: string; dataCoveragePct?: number; factors: ReadonlyArray<WeightedFactor & { id: string; score: number; points: number; effectiveWeight?: number }> }): boolean {
+  const whole = (item: unknown, limit: number): item is number => typeof item === 'number' && Number.isFinite(item) && item >= 0 && item <= limit && Math.abs(item * 100 - Math.round(item * 100)) < 1e-6;
+  if (!Array.isArray(value.factors) || value.factors.length !== OPPORTUNITY_SPEC.factors.length || !whole(value.score, 100) || !whole(value.dataCoveragePct, 100)) return false;
+  if (!value.factors.every((factor, index) => factor.id === OPPORTUNITY_SPEC.factors[index].id && factor.weight === OPPORTUNITY_SPEC.factors[index].weight && typeof factor.counted === 'boolean'
+    && whole(factor.score, 10) && whole(factor.points, 100) && whole(factor.modelInputCoveragePct, 100) && whole(factor.effectiveWeight, 100))) return false;
+  const scored = value.ratingStatus === 'rated' || value.ratingStatus === 'partial', weights = opportunityEffectiveWeights(value.factors);
+  return (value.ratingStatus === 'not-rated' || value.ratingStatus === ratingStatusForCoverage(value.dataCoveragePct!))
+    && Math.abs(value.dataCoveragePct! - opportunityDataCoverage(value.factors)) < 1e-9
+    && value.factors.every((factor, index) => factor.effectiveWeight === weights[index] && factor.points === (scored ? opportunityFactorPoints(factor.score, weights[index]) : 0))
+    && value.score === (scored ? opportunityPointsTotal(value.factors) : 0);
 }
