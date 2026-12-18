@@ -6,6 +6,7 @@ import { PROVEN_CAPITALIZATION_SOURCE } from './opportunity-thesis';
 import { modelFactsSource, relativeChange } from './opportunity-metrics';
 import { hasVerifiedShareRatio, reviewShareSplits } from './research';
 import { businessKindForSic, sicFromEvidenceTag, type BusinessKind } from './sector-models';
+import { commonEquityListing } from './financial-integrity';
 
 type SecRow = { start?: string; end?: string; val?: number; filed?: string; form?: string; accn?: string };
 type FactRow = SecRow & { start: string; end: string; val: number; filed: string; form: string; tag: string; unit: string; priority: number };
@@ -844,7 +845,7 @@ export function applySecModelResearch(snapshot: Snapshot, payload: unknown, hist
       tag: `${facts.result.basis === 'quarter' ? 'الربع المنتهي' : 'السنة المنتهية'} ${facts.result.end} مقابل ${facts.result.priorEnd} من SEC؛ ليست مقارنة بتوقعات المحللين` };
     delete next.provenance.lastEarningsStatus.periodStart;
   }
-  if (!next.equityCapitalizationReview && next.securityType === 'common') {
+  if (!next.equityCapitalizationReview && commonEquityListing(next)) {
     const review = proveEquityCapitalization(cik, payload, facts, asOf, retrievedAt);
     if (review) next.equityCapitalizationReview = review;
   }

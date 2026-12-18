@@ -273,3 +273,13 @@ test('less than a year of cash caps downside risk; loss-makers are ranked on val
  assert.equal(profitable.family,loser.family,'one peer family for profitable and loss-making operating companies');
  assert.ok('price-sales' in profitable.metrics,'profitable companies are in the loss-makers\' valuation distribution');
 });
+
+test('partnership common units are rated as company equity; SPAC units stay unrated',()=>{
+ const directory=(tag)=>({source:'Nasdaq Trader official symbol directory',url:'https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt',periodEnd:'2026-10-02',availableAt:'2026-10-02T21:00:00Z',retrievedAt:asOf,confidence:'high',rightsStatus:'redistribution-permitted',tag});
+ const lp={...operating.strong(),securityType:'unit'};lp.provenance={...lp.provenance,securityType:directory('Cheniere Energy Partners, LP Common Units')};
+ const result=evaluateOpportunity(lp);assert.notEqual(result.ratingStatus,'not-rated');assert.ok(result.score>0);
+ const mlp={...lp,provenance:{...lp.provenance,securityType:directory('MPLX LP Common Units Representing Limited Partner Interests')}};assert.notEqual(evaluateOpportunity(mlp).ratingStatus,'not-rated');
+ for(const tag of ['McKinley Acquisition Corporation - Units','Colombier Acquisition Corp. III Units, each consisting of one Class A ordinary share and one-eighth of one warrant'])
+  assert.equal(evaluateOpportunity({...lp,provenance:{...lp.provenance,securityType:directory(tag)}}).ratingStatus,'not-rated',tag);
+ const blank={...lp,provenance:{...lp.provenance,industryModel:{...lp.provenance.industryModel,tag:'SIC 6770: Blank Checks'}}};assert.equal(evaluateOpportunity(blank).ratingStatus,'not-rated');
+});

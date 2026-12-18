@@ -4,7 +4,7 @@ import { readCompanyMetrics } from './opportunity-metrics';
 import { conflictAffectsKeys, modelFactorConflicts } from './opportunity-conflicts';
 import { usableEvidence, evidenceTimestamp, validEvidenceConversion } from './evidence';
 import { NOT_RATED_SECURITY_TYPES, OPPORTUNITY_SPEC, opportunityDataCoverage, opportunityEffectiveWeights, opportunityFactorPoints, opportunityPointsTotal, opportunitySpecHash, ratingArithmeticValid, type OpportunityFactorId, type OpportunityRiskTolerance } from './opportunity-spec';
-import { financialIntegrityFindings } from './financial-integrity';
+import { commonEquityListing, financialIntegrityFindings, partnershipCommonUnits } from './financial-integrity';
 import {buildOpportunityThesis,type OpportunityThesis} from './opportunity-thesis';
 import {ratingStatusForCoverage,type RatingStatus} from './rating-status';
 import {BUSINESS_KIND_LABELS,RATING_MODEL_LABELS,type BusinessKind,type RatingModelId} from './sector-models';
@@ -239,7 +239,7 @@ export function evaluateOpportunity(
     && !!securityEvidence && isOpportunityIdentityEvidenceValid(securityEvidence, snapshot.asOf)
     && !!exchangeEvidence && isOpportunityIdentityEvidenceValid(exchangeEvidence, snapshot.asOf);
   const securityValid = securityKnown
-    && snapshot.securityType === 'common'
+    && commonEquityListing(snapshot)
     && (OPPORTUNITY_SPEC.supportedExchanges as readonly string[]).includes(snapshot.exchange!);
   const adrNeedsConversion=securityKnown&&snapshot.securityType==='adr'&&(OPPORTUNITY_SPEC.supportedExchanges as readonly string[]).includes(snapshot.exchange!);
   if(snapshot.listingStatus==='not-confirmed-current')add('listing-membership','UNKNOWN','Current official listing is unconfirmed; the row is retained without a score.');
@@ -273,8 +273,8 @@ export function evaluateOpportunity(
   const thesis = buildOpportunityThesis(snapshot, horizonMonths);
   const models = proxyOpportunityEvidence(snapshot, horizonMonths, {replayTrace, thesis});
   const business = readCompanyMetrics(snapshot, thesis);
-  const instrumentExcluded = NOT_RATED_SECURITY_TYPES.has(snapshot.securityType ?? ''), shell = business.kind === 'shell';
-  const companyShare = snapshot.listingStatus !== 'not-confirmed-current' && (snapshot.securityType === 'common' || snapshot.securityType === 'adr') && !shell;
+  const instrumentExcluded = NOT_RATED_SECURITY_TYPES.has(snapshot.securityType ?? '') && !partnershipCommonUnits(snapshot), shell = business.kind === 'shell';
+  const companyShare = snapshot.listingStatus !== 'not-confirmed-current' && (commonEquityListing(snapshot) || snapshot.securityType === 'adr') && !shell;
   // Without an SEC classification no model grades the company; only reviewed
   // factors can still be counted, which rarely reaches the minimum coverage.
   let evidencedWeight = 0;

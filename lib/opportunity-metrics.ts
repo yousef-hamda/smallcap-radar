@@ -1,7 +1,7 @@
 import type {Provenance,Snapshot} from './engine';
 import type {ModelFactId,SecModelFacts} from './sec-opportunity';
 import {derivedEvidence,evidenceTimestamp,usableEvidence,validEvidenceConversion} from './evidence';
-import {commonPerShareMetricsApplicable,modelEvidenceAvailable,operatingIssuerMetricsApplicable} from './financial-integrity';
+import {commonEquityListing,commonPerShareMetricsApplicable,modelEvidenceAvailable,operatingIssuerMetricsApplicable} from './financial-integrity';
 import {intrinsicValuationGrade,type OpportunityThesis} from './opportunity-thesis';
 import {hasVerifiedShareRatio} from './research';
 import {RATING_MODELS,businessKindForSic,peerMetricsForFamily,sicFromEvidenceTag,type BusinessKind,type MetricId,type RatingModelId} from './sector-models';
@@ -187,7 +187,7 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
   if((snapshot.provenance.marketCap.currency??'USD')!=='USD')return 'incompatible-currency';
   // The official cover page counts more shares than the vendor does: the vendor
   // figure covers one class or is out of date, and would flatter every multiple.
-  if(facts?.coverShares&&snapshot.securityType==='common'&&cap.value<.6*price.value*facts.coverShares.value)return 'market-cap-contradicts-share-count';
+  if(facts?.coverShares&&commonEquityListing(snapshot)&&cap.value<.6*price.value*facts.coverShares.value)return 'market-cap-contradicts-share-count';
   return cap.value;
  })();
  const perPrice=(flow:Flow|undefined,key:'revenue'|'netIncome'|'fcf'|null,calculate:(value:number,cap:number)=>number,extra:Partial<MetricReading>={}):MetricReading=>{

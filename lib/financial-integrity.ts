@@ -41,14 +41,26 @@ export function compatibleSnapshotMetrics(snapshot: Snapshot, keys: string[], ki
   return compatibleFinancialSources(keys.map(key => snapshot.provenance?.[key]), kind);
 }
 
+/** A publicly traded partnership's common units are its common equity. The
+ * official directory names them ("Common Units", "representing limited
+ * partner interests"); SPAC units ("- Units": share plus warrant) never match
+ * and a blank-check SIC is refused. */
+export function partnershipCommonUnits(snapshot: Snapshot) {
+  if (snapshot.securityType !== 'unit') return false;
+  const tag = snapshot.provenance?.securityType?.tag ?? '', sic = snapshot.provenance?.industryModel?.tag ?? '';
+  return /\bcommon units\b|representing limited partner(ship)? interests?/i.test(tag) && !/\bwarrants?\b|\bacquisition corp/i.test(tag) && !/^SIC 6770:/.test(sic);
+}
+/** Common shares, and partnership common units, are a company's common equity. */
+export function commonEquityListing(snapshot: Snapshot) { return snapshot.securityType === 'common' || partnershipCommonUnits(snapshot); }
+
 /** Missing security terms cannot turn issuer fundamentals into a different
  * instrument's per-share economics. Other securities keep numeric grades. */
 export function operatingIssuerMetricsApplicable(snapshot: Snapshot) {
-  return snapshot.listingStatus!=='not-confirmed-current' && (snapshot.securityType === 'common' || snapshot.securityType === 'adr');
+  return snapshot.listingStatus!=='not-confirmed-current' && (commonEquityListing(snapshot) || snapshot.securityType === 'adr');
 }
 
 export function commonPerShareMetricsApplicable(snapshot: Snapshot) {
-  return snapshot.listingStatus!=='not-confirmed-current' && (snapshot.securityType === 'common'
+  return snapshot.listingStatus!=='not-confirmed-current' && (commonEquityListing(snapshot)
     || (snapshot.securityType === 'adr' && !!snapshot.adrRatio && snapshot.adrRatio.value > 0
       && usableEvidence(snapshot.adrRatio.source,snapshot.asOf)
       && Date.parse(snapshot.adrRatio.source.retrievedAt) <= Date.parse(snapshot.asOf)));

@@ -1,7 +1,7 @@
 import type {Snapshot,Provenance} from './engine';
 import type {OpportunityEvidence,OpportunityEvidenceSet} from './opportunity-engine';
 import {OPPORTUNITY_SPEC,type OpportunityFactorId} from './opportunity-spec';
-import {modelEvidenceAvailable} from './financial-integrity';
+import {commonEquityListing,modelEvidenceAvailable} from './financial-integrity';
 import {industryGrade} from './industry-grades';
 import {buildOpportunityThesis,type OpportunityThesis} from './opportunity-thesis';
 import {METRIC_DEPENDENCIES,conflictAffectsKeys,modelFactorConflicts} from './opportunity-conflicts';
@@ -69,7 +69,7 @@ function gradeFactors(original:Snapshot,horizonMonths:number,replayTrace:boolean
  const snapshot=original.listingStatus==='not-confirmed-current'?{...original,provenance:{},industryContext:undefined,opportunityResearch:undefined}:original;
  const thesis=snapshot===original&&suppliedThesis?suppliedThesis:buildOpportunityThesis(snapshot,horizonMonths);
  const metrics=readCompanyMetrics(snapshot,thesis),table=modelComponents(metrics.model),output:OpportunityEvidenceSet={};
- const applicable=snapshot.listingStatus!=='not-confirmed-current'&&(snapshot.securityType==='common'||snapshot.securityType==='adr')&&metrics.model!==null;
+ const applicable=snapshot.listingStatus!=='not-confirmed-current'&&(commonEquityListing(snapshot)||snapshot.securityType==='adr')&&metrics.model!==null;
  for(const factor of OPPORTUNITY_SPEC.factors){
   if(factor.id==='catalysts'){
    output.catalysts=unverifiedCatalysts(snapshot,horizonMonths);

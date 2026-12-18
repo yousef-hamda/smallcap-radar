@@ -11,7 +11,7 @@ import {OPPORTUNITY_SPEC,opportunitySpecHash} from './opportunity-spec';
 import {secUserAgentCacheVersion} from './sec-user-agent';
 import {industryObservation} from './opportunity-metrics';
 import {buildIndustryContext,buildIndustryDistributions,industryKeys,industryPartition,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS,type IndustryDistribution,type IndustryObservation} from './industry-grades';
-import {alignSnapshotFinancials} from './financial-integrity';
+import {alignSnapshotFinancials,commonEquityListing} from './financial-integrity';
 /** Exactly what the evaluation reads, so pass 1 and grading see the same ratios. */
 const ratingInput=(snapshot:Snapshot)=>applyFinancingRisk(alignSnapshotFinancials(snapshot));
 export const db=()=>{const d=(env as any).DB;if(!d)throw Error('قاعدة البيانات غير متاحة');return d;};
@@ -590,7 +590,7 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
   }else if(phase==='issuer_counts'){
    const countSize=Math.min(size,98),rows=(await d.prepare('SELECT symbol,payload FROM fundamental_snapshots WHERE run_id=? AND symbol>? ORDER BY symbol COLLATE BINARY ASC LIMIT ?').bind(runId,cursor,countSize).all()).results as any[];
    const counts=new Map<number,number>();
-   for(const row of rows){let snapshot:any;try{snapshot=JSON.parse(row.payload)}catch{continue;}const cik=Number(snapshot.cik);if(snapshot.securityType==='common'&&Number.isSafeInteger(cik)&&cik>0)counts.set(cik,(counts.get(cik)??0)+1);}
+   for(const row of rows){let snapshot:any;try{snapshot=JSON.parse(row.payload)}catch{continue;}const cik=Number(snapshot.cik);if(commonEquityListing(snapshot)&&Number.isSafeInteger(cik)&&cik>0)counts.set(cik,(counts.get(cik)??0)+1);}
    const writes:any[]=[gate];
    for(const [cik,count] of counts)writes.push(gated('INSERT INTO opportunity_issuer_listing_counts(run_id,generation,cik,listing_count) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?) ON CONFLICT(run_id,generation,cik) DO UPDATE SET listing_count=listing_count+excluded.listing_count',[runId,generation,cik,count]));
    const done=rows.length<countSize,nextCursor=done?'':String(rows.at(-1)?.symbol??cursor),nextPhase=done?'evaluate':'issuer_counts';
