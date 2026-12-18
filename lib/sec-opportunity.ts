@@ -656,6 +656,10 @@ export function buildSecModelFacts(cik: number, payload: unknown, asOf: string, 
     const set = (id: ModelFactId, cell: Cell | null) => { if (cell) cells[id] = cell; };
     for (const [id, tags] of Object.entries(FLOW_TAGS)) set(id as ModelFactId, first(tags, tag => windowFlow(tag, end, annualOnly)));
     set('revenue', first(kind === 'operating' || kind === 'unclassified' ? [...REVENUE_TAGS, 'RevenuesNetOfInterestExpense'] : TOTAL_REVENUE_TAGS, tag => windowFlow(tag, end, annualOnly)));
+    // Banks often report no revenue total; net interest income plus noninterest
+    // income of the same window is the standard bank revenue measure.
+    if (!cells.revenue && kind === 'bank' && cells.netInterestIncome && cells.noninterestIncome)
+      cells.revenue = { value: cells.netInterestIncome.value + cells.noninterestIncome.value, tag: 'InterestIncomeExpenseNet+NoninterestIncome', filed: [cells.netInterestIncome.filed, cells.noninterestIncome.filed].sort().at(-1)! };
     const capex = [...new Set(CAPEX_TAGS)].map(tag => windowFlow(tag, end, annualOnly)).filter((cell): cell is Cell => !!cell);
     if (capex.length) set('capex', capex.reduce((largest, cell) => Math.abs(cell.value) > Math.abs(largest.value) ? cell : largest));
     for (const [id, tags] of Object.entries(INSTANT_TAGS)) set(id as ModelFactId, first(tags, tag => instant(tag, end)));

@@ -270,7 +270,9 @@ export function evaluateOpportunity(
   const models = proxyOpportunityEvidence(snapshot, horizonMonths, {replayTrace, thesis});
   const business = readCompanyMetrics(snapshot, thesis);
   const instrumentExcluded = NOT_RATED_SECURITY_TYPES.has(snapshot.securityType ?? ''), shell = business.kind === 'shell';
-  const companyShare = snapshot.listingStatus !== 'not-confirmed-current' && (snapshot.securityType === 'common' || snapshot.securityType === 'adr') && business.model !== null;
+  const companyShare = snapshot.listingStatus !== 'not-confirmed-current' && (snapshot.securityType === 'common' || snapshot.securityType === 'adr') && !shell;
+  // Without an SEC classification no model grades the company; only reviewed
+  // factors can still be counted, which rarely reaches the minimum coverage.
   let evidencedWeight = 0;
   const graded = OPPORTUNITY_SPEC.factors.map(spec => {
     const supplied = evidence[spec.id];
@@ -306,7 +308,10 @@ export function evaluateOpportunity(
     // Reviewed judgement replaces the model grade. A calculator over the same
     // reported numbers does not: it only confirms their sourcing.
     const replaceGrade = useReviewed && !SAME_INPUT_RUBRICS.test(candidate!.calculation!.rubricId);
-    const withheld = !companyShare || (assessmentConflicts.length > 0 && !replaceGrade);
+    // A conflict inside a supplied assessment withholds that assessment. Model
+    // grades read their own facts; conflicts in those facts are handled per
+    // component (sourceConflicts) or drop the fact during SEC extraction.
+    const withheld = !companyShare;
     const score = withheld ? 0 : replaceGrade ? Math.round((catalystScore ?? candidate!.score!) * 100) / 100 : model.score!;
     const coveragePct = useReviewed ? rawCoverage : 0;
     // What was not reviewed or observed is missing: it lowers data coverage and
@@ -333,8 +338,8 @@ export function evaluateOpportunity(
       confidence: useReviewed ? candidate!.confidence ?? 'medium' as const : 'low' as const,
       rationale: !companyShare ? model.rationale
         : replaceGrade ? `${candidate!.rationale} ${catalystScore !== null ? `يُحتسب أقوى حدث جوهري موثق فقط (${catalystScore}/10). ` : ''}راجعت المصادر ${rawCoverage}% من هذا العامل؛ الباقي غير متاح.`
-        : assessmentConflicts.length ? `تعارض في مراجعة العامل: ${assessmentConflicts.join('; ')}؛ حُجب العامل إلى حين تسويته.`
-        : model.rationale,
+        : assessmentConflicts.length ? `${model.rationale} تعارض في المراجعة المرفقة (${assessmentConflicts.slice(0, 3).join('; ')})؛ لم تُستخدم المراجعة.`
+        : candidate?.proxy ? candidate.rationale : model.rationale,
       sources: replaceGrade ? sources : model.sources,
       calculation: replaceGrade ? { ...candidate!.calculation!, inputs: [...candidate!.calculation!.inputs, ...(catalystScore !== null ? [{ name: 'reviewed-original-grade', value: candidate!.score! }, { name: 'qualified-material-event-score', value: catalystScore }] : []), { name: 'reviewed-grade', value: catalystScore ?? candidate!.score! }, { name: 'reviewed-coverage-pct', value: rawCoverage }] } : model.calculation,
       conflicts,
@@ -353,7 +358,8 @@ export function evaluateOpportunity(
   const ratingNote = instrumentExcluded ? 'هذه الورقة ليست سهم شركة عاديًا، لذلك لا تُقيَّم.'
     : shell ? 'شركة استحواذ بلا نشاط تشغيلي، لذلك لا تُقيَّم.'
     : snapshot.listingStatus === 'not-confirmed-current' ? 'الإدراج الحالي غير مؤكد، لذلك لا توجد درجة.'
-    : !companyShare ? business.model === null && (snapshot.securityType === 'common' || snapshot.securityType === 'adr') ? 'تصنيف نشاط الشركة لدى SEC غير متاح أو بلا نموذج مناسب، لذلك لا توجد درجة.' : 'نوع الورقة غير معروف، لذلك لا توجد درجة.'
+    : !companyShare ? 'نوع الورقة غير معروف، لذلك لا توجد درجة.'
+    : business.model === null ? `تصنيف نشاط الشركة لدى SEC غير متاح أو بلا نموذج مناسب؛ البيانات المراجعة ${dataCoveragePct}% من الممكن.${scored ? '' : ' لا توجد درجة.'}`
     : `${RATING_MODEL_LABELS[business.model!]} · ${BUSINESS_KIND_LABELS[business.kind]} · البيانات المتاحة ${dataCoveragePct}% من الممكن.${scored ? ' الدرجة تقيس جودة الشركة وسعرها، وليست احتمال ربح.' : ' البيانات لا تكفي لإعطاء درجة.'}`;
   const requiredFactorsPresent = OPPORTUNITY_SPEC.requiredRankedFactors.every(id => factors.find(factor => factor.id === id)?.complete);
   const sourceEligible = !hardFailure
@@ -450,7 +456,7 @@ export function isCurrentOpportunityEvaluation(value: unknown): value is Opportu
     && evaluation.ratingStatus !== undefined && ratingArithmeticValid(evaluation)
     && evaluation.modelInputCoveragePct === evaluation.dataCoveragePct
     && typeof evaluation.ratingNote === 'string' && evaluation.ratingNote.length > 0
-    && (evaluation.ratingStatus === 'insufficient' || evaluation.ratingStatus === 'not-rated' || !!evaluation.ratingModel)
+    && (evaluation.ratingModel === null || (typeof evaluation.ratingModel === 'string' && evaluation.ratingModel in RATING_MODEL_LABELS))
     && evaluation.factors.every(factor => !!factor.calculation?.rubricId && factor.calculation.inputs.length > 0
       // Catalysts enter the score only with their reviewed-event calculation.
       && factor.counted === (factor.id !== 'catalysts' || (factor.calculation.rubricId === 'catalysts-v2-explicit-units' && factor.evidenced)));

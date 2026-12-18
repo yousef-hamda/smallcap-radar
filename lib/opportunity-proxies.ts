@@ -82,15 +82,30 @@ function gradeFactors(original:Snapshot,horizonMonths:number,replayTrace:boolean
   availability?.push({factorId:factor.id,factorWeight:factor.weight,applicable,components:graded.map(item=>({
    componentId:item.spec.id,label:item.spec.label,weight:item.spec.weight,optional:!!item.spec.optional,
    state:item.grade!==null?'usable':applicable&&!item.blocked?'missing':'withheld',gradeState:item.grade===null?'unavailable':item.grade===0?'zero':'positive',
-   reasons:item.grade!==null?[]:[!applicable?{code:'security-not-applicable' as const}:item.blocked?{code:'source-conflict' as const}:publicReason(item.reading.reason,item.reading.input)],
+   reasons:item.grade!==null?[]:!applicable?[{code:'security-not-applicable'}]:item.blocked?[{code:'source-conflict'}]:inputReasons(snapshot,item),
    inputs:(METRIC_DEPENDENCIES[item.spec.metric]??[]).filter(key=>key in snapshot.provenance).map(key=>{
     const source=snapshot.provenance[key],reason=modelEvidenceAvailable(source,snapshot.asOf)?INSPECTED.has(key)?inspectObservation(snapshot,key).reason:null:evidenceAvailabilityFailure(source,snapshot.asOf);
     return {key,available:reason===null,rightsStatus:source.rightsStatus??null,reason:reason===null?null:publicReason(reason).code};
    }),
   }))});
  }
+ const intrinsic=output.valuation?.calculation?.inputs.find(item=>item.name==='intrinsic-value-sensitivity:grade');
+ if(typeof intrinsic?.value==='number'&&thesis.valuation.status==='available'){
+  output.valuation!.calculation!.inputs.push({name:'normalized owner cash flow',value:thesis.valuation.normalizedCashflow!,unit:'USD'},{name:'normalized net income',value:thesis.valuation.normalizedEarnings!,unit:'USD'},
+   ...thesis.valuation.scenarios.flatMap(item=>[{name:`${item.name}:intrinsic estimate`,value:item.valuePerSecurity,unit:'USD'},{name:`${item.name}:upside`,value:item.upside},{name:`${item.name}:required return assumption`,value:item.requiredReturn},{name:`${item.name}:growth assumption`,value:item.initialGrowth}]));
+ }
  if(replayTrace&&output.valuation?.calculation)output.valuation.calculation.replayContext={schemaVersion:'opportunity-valuation-factor-replay-v2',valuation:thesis.valuation.replayContext,intrinsicPolicy:thesis.valuation.assumptions,industryContext:snapshot.industryContext??null};
  return {output,metrics};
+}
+/** The model's own reason first, then every saved input of the component that
+ * fails its date, source or scope checks, so one gap cannot hide another. */
+function inputReasons(snapshot:Snapshot,item:Graded):AvailabilityReason[] {
+ const reasons=[publicReason(item.reading.reason,item.reading.input)];
+ for(const key of METRIC_DEPENDENCIES[item.spec.metric]??[])if(INSPECTED.has(key)&&(key in snapshot||key in (snapshot.provenance??{}))){
+  const reason=inspectObservation(snapshot,key).reason;
+  if(reason)reasons.push(publicReason(reason,key));
+ }
+ return [...new Map(reasons.map(reason=>[`${reason.code}:${reason.input??''}`,reason])).values()];
 }
 const INSPECTED=new Set(['price','marketCap','revenue','netIncome','fcf','cash','debt','return12m','low52w','high52w','ma30w','dilution','revenueGrowth','grossMargin','operatingMarginTrend']);
 

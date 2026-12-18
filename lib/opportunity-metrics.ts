@@ -111,21 +111,24 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
 
  // Annual flows in the filing currency. The aligned SEC window comes first;
  // a saved annual or trailing snapshot value is used only when it is absent.
- const annual=(key:'revenue'|'netIncome'|'fcf'):Flow|undefined=>{
+ // Margins only need one shared window; amounts compared with a price, a
+ // balance or a year need a full year (330–380 days).
+ const annual=(key:'revenue'|'netIncome'|'fcf',minimum=330):Flow|undefined=>{
   const value=inspectObservation(snapshot,key).value,source=snapshot.provenance?.[key];
   const length=source?.periodStart?days(source.periodStart,source.periodEnd):0;
-  return value!==null&&length>=330&&length<=380&&source?.currency?{value,sources:[source]}:undefined;
+  return value!==null&&length>=minimum&&length<=380&&source?.currency?{value,sources:[source]}:undefined;
  };
+ const fullYear=(flow:Flow|undefined)=>{const source=flow?.sources[0],length=source?.periodStart?days(source.periodStart,source.periodEnd):0;return !!flow&&length>=330&&length<=380;};
  const flows:Inputs={};
  const ocf=finite(now.operatingCashFlow)?{value:now.operatingCashFlow,sources:cite('operatingCashFlow')}:undefined;
  if(ocf)flows.operatingCashFlow=ocf;
- flows.revenue=finite(now.revenue)?{value:now.revenue,sources:cite('revenue')}:annual('revenue');
- flows.netIncome=finite(now.netIncome)?{value:now.netIncome,sources:cite('netIncome')}:annual('netIncome');
+ flows.revenue=finite(now.revenue)?{value:now.revenue,sources:cite('revenue')}:annual('revenue',55);
+ flows.netIncome=finite(now.netIncome)?{value:now.netIncome,sources:cite('netIncome')}:annual('netIncome',55);
  // Capital spending can only lower free cash flow. When it is not reported and
  // operations already burn cash, operating cash flow is the favourable bound
  // and is still negative: the burn is observed, not missing.
  flows.freeCashFlow=ocf&&finite(now.capex)?{value:ocf.value-Math.abs(now.capex),sources:cite('operatingCashFlow','capex')}
-  :annual('fcf')??(ocf&&ocf.value<0?{...ocf,bounded:true}:undefined);
+  :annual('fcf',55)??(ocf&&ocf.value<0?{...ocf,bounded:true}:undefined);
  const {revenue,netIncome,freeCashFlow}=flows,cashFlow=freeCashFlow??ocf;
  const sameWindow=(a:Flow,b:Flow)=>{const [x,y]=[a.sources[0],b.sources[0]];return !!x&&!!y&&x.currency===y.currency&&x.periodEnd===y.periodEnd&&x.periodStart===y.periodStart;};
 
@@ -152,7 +155,11 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
    if(debt!==undefined&&debt>=0)return {cash:liquid,debt,sources:cite('cash','shortTermInvestments','debt')};
    const saved=inspectObservation(snapshot,'debt').value;
    if(saved!==null&&saved>=0&&source!.periodEnd===facts!.end&&source!.currency===facts!.unit)return {cash:liquid,debt:saved,sources:[...cite('cash','shortTermInvestments'),source!]};
-   if(liabilities!==undefined&&liabilities>=0)return {cash:liquid,debt:liabilities,sources:cite('cash','assets','equity'),bounded:true};
+   // Borrowings due within a year sit inside current liabilities, so long-term
+   // debt plus all current liabilities is a tighter bound when both exist.
+   const longTerm=balance('longTermDebt'),current=balance('currentLiabilities');
+   const bound=Math.min(liabilities!==undefined&&liabilities>=0?liabilities:Infinity,longTerm!==undefined&&current!==undefined&&longTerm>=0&&current>=0?longTerm+current:Infinity);
+   if(Number.isFinite(bound))return {cash:liquid,debt:bound,sources:cite('cash','liabilities','longTermDebt','currentLiabilities'),bounded:true};
   }
   const a=inspectObservation(snapshot,'cash'),b=inspectObservation(snapshot,'debt'),x=snapshot.provenance?.cash,y=snapshot.provenance?.debt;
   if(a.value===null||b.value===null)return a.reason??b.reason??'missing-value';
@@ -180,7 +187,7 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
  const perPrice=(flow:Flow|undefined,key:'revenue'|'netIncome'|'fcf'|null,calculate:(value:number,cap:number)=>number,extra:Partial<MetricReading>={}):MetricReading=>{
   if(!finite(capitalization))return missing(capitalization as MetricReasonCode,'marketCap');
   // A foreign-currency filing is priced from its documented dollar translation.
-  const usable=flow&&flow.sources[0]?.currency==='USD'?flow:key?annual(key):undefined;
+  const usable=fullYear(flow)&&flow!.sources[0]?.currency==='USD'?flow:key?annual(key):undefined;
   if(!usable)return missing(flow?'incompatible-currency':'missing-value',key??undefined);
   if(usable.sources[0]?.currency!=='USD')return missing('incompatible-currency',key??undefined);
   return observed(calculate(usable.value,capitalization),[...usable.sources,snapshot.provenance.marketCap],{...(usable.bounded?{bounded:true}:{}),...extra});
@@ -206,6 +213,7 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
  const fact=(id:ModelFactId)=>finite(now[id])?{value:now[id]!,sources:cite(id)}:undefined;
  const burnYears=():{years:number;sources:Provenance[]}|MetricReading=>{
   if(!cashFlow)return missing('missing-value','fcf');
+  if(!fullYear(cashFlow))return missing('incompatible-runway-period');
   if(cashFlow.value>=0)return ruled(10,'التدفق النقدي غير سالب',cashFlow.sources);
   if(!liquid)return missing('missing-value','cash');
   if(liquid.source.currency!==cashFlow.sources[0].currency||liquid.source.periodEnd!==cashFlow.sources[0].periodEnd)return missing('incompatible-runway-period');
