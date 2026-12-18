@@ -7,6 +7,7 @@ import { companySnapshot, consumeProviderIssues, enrichSnapshotsWithSecOpportuni
 import { fetchBulkFundamentals, fetchCompanyFactsFallback, needsCompanyFacts, preliminarySnapshot, type BulkFundamentals } from './bulk';
 import { opportunityHistoryMetrics, completedSessionQuote, reviewShareSplits, shareReviewHistoryDays } from './research';
 import { applyFinancingRisk } from './financing-risk';
+import {secBulkEnabled,secBulkPresent} from './sec-bulk-client';
 import {decodeHistoryCache,encodeHistoryCache,incrementalHistoryDays,mergeRecentHistory} from './history-cache';
 
 const BATCH_SIZE = 1;
@@ -22,6 +23,14 @@ const SCORE_BATCH_SIZE = 200;
 // durable cursor per tick to reduce scheduler/D1 overhead between fetch waves.
 const COMPANY_FACTS_BATCH_SIZE = 36;
 const OPPORTUNITY_BATCH_SIZE = 8;
+// With the bulk copy an issuer needs no metadata request, and its archived
+// filing documents none either; most of a batch finishes from local data.
+// Later waves start only within the budget, so slow live requests still end
+// well inside the 90-second lease. Live SEC traffic stays under the shared
+// 8 requests/second slot queue whatever the batch size.
+const COMPANY_FACTS_BULK_BATCH_SIZE = 90;
+const OPPORTUNITY_BULK_BATCH_SIZE = 24;
+const SEC_WAVE_BUDGET_MS = 20_000;
 // The durable SEC request queue caps aggregate traffic at 8 requests/sec,
 // below SEC's 10 requests/sec fair-access ceiling. Use its full bounded batch
 // concurrently rather than waiting through two groups of four issuer lookups.
@@ -73,7 +82,7 @@ async function universePage(runId:string,kind:string,index:number){const row=awa
 async function runCompanies(run:any){
  if(!['paged-v1','paged-v2'].includes(run.universe))return JSON.parse(run.universe||'[]');
  if(run.stage===4){const row=await db().prepare('SELECT payload FROM raw_cache WHERE key=?').bind(`universe:${run.id}:ciks`).first() as any;return JSON.parse(row?.payload||'[]').map((cik:number)=>({cik}));}
- const count=run.stage===9?SCORE_BATCH_SIZE:run.stage===5?COMPANY_FACTS_BATCH_SIZE:run.stage===11?OPPORTUNITY_BATCH_SIZE:run.source.includes('quick')?BATCH_SIZE:HISTORY_BATCH_SIZE;
+ const count=run.stage===9?SCORE_BATCH_SIZE:run.stage===5?COMPANY_FACTS_BULK_BATCH_SIZE:run.stage===11?OPPORTUNITY_BULK_BATCH_SIZE:run.source.includes('quick')?BATCH_SIZE:HISTORY_BATCH_SIZE;
  const kind=run.stage===10?'history':run.stage===11?'opportunity':'candidates';
  const companies:any[]=[];
  const pageSize=universePageSize(run),start=Math.floor(run.offset/pageSize),end=Math.floor(Math.min(run.total-1,run.offset+count-1)/pageSize);
@@ -287,7 +296,19 @@ export async function processScanBatch(runId: string) {
       return true;
     });
     const retrying = run.offset >= run.total;
-    const cursorEnd = Math.min(run.total, run.offset + COMPANY_FACTS_BATCH_SIZE);
+    let width = COMPANY_FACTS_BATCH_SIZE;
+    if (!retrying && secBulkEnabled()) {
+      // Widen the cursor while at most the usual number of issuers would still
+      // need a live request, so a tick never takes longer than it did before.
+      const window = companies.slice(run.offset, run.offset + COMPANY_FACTS_BULK_BATCH_SIZE);
+      const present = await secBulkPresent('companyfacts', [...new Set<number>(window.map((company: any) => Number(company?.cik)).filter((cik: number) => Number.isSafeInteger(cik) && cik > 0))]);
+      if (present) {
+        const live = new Set<number>(); width = 0;
+        for (const company of window) { const cik = Number(company?.cik); if (Number.isSafeInteger(cik) && cik > 0 && !present.has(cik) && !live.has(cik)) { if (live.size >= COMPANY_FACTS_BATCH_SIZE) break; live.add(cik); } width++; }
+        width = Math.max(1, width);
+      }
+    }
+    const cursorEnd = Math.min(run.total, run.offset + width);
     const listingJobs = retrying ? queue.slice(0, COMPANY_FACTS_BATCH_SIZE) : companies.slice(run.offset, cursorEnd).map((company: any) => ({ company, attempt: 0 }));
     const jobs: any[] = [];
     const batchJobCiks = new Set<number>();
@@ -570,10 +591,12 @@ export async function processScanBatch(runId: string) {
   if (!isQuick && run.stage === 11) {
     const retrying = run.offset >= run.total;
     const queue = JSON.parse(run.retry_queue || '[]');
-    const jobs = retrying ? queue.slice(0, OPPORTUNITY_BATCH_SIZE) : companies.slice(run.offset, run.offset + OPPORTUNITY_BATCH_SIZE).map((company:any) => ({company,attempt:0}));
-    const remaining = retrying ? queue.slice(OPPORTUNITY_BATCH_SIZE) : queue;
+    const batchSize = secBulkEnabled() ? OPPORTUNITY_BULK_BATCH_SIZE : OPPORTUNITY_BATCH_SIZE, started = Date.now();
+    let jobs = retrying ? queue.slice(0, batchSize) : companies.slice(run.offset, run.offset + batchSize).map((company:any) => ({company,attempt:0}));
+    const remaining = retrying ? queue.slice(batchSize) : queue;
     const tickers: string[] = [...new Set<string>(jobs.flatMap((job:any)=>job.company.tickers ?? [job.company.ticker]))];
-    const rows = tickers.length ? (await database.prepare(`SELECT symbol,payload FROM fundamental_snapshots WHERE run_id=? AND symbol IN (${tickers.map(()=>'?').join(',')})`).bind(run.id,...tickers).all()).results as any[] : [];
+    const rows:any[] = [];
+    for(let index=0;index<tickers.length;index+=90){const part=tickers.slice(index,index+90);rows.push(...(await database.prepare(`SELECT symbol,payload FROM fundamental_snapshots WHERE run_id=? AND symbol IN (${part.map(()=>'?').join(',')})`).bind(run.id,...part).all()).results as any[]);}
     const bySymbol = new Map<string,any>(rows.map((row:any)=>[row.symbol,row]));
     const marketBySymbol=new Map<string,Awaited<ReturnType<typeof historicalMarketData>>>();
     for(const ticker of tickers){
@@ -584,7 +607,7 @@ export async function processScanBatch(runId: string) {
     const benchmarkRow=await latestScanHistory('SPY');
     if(benchmarkRow)benchmarkResearch=await cachedMarketHistory(benchmarkRow.payload);
     const outcomes:any[]=[];
-    for(let start=0;start<jobs.length;start+=OPPORTUNITY_PROVIDER_CONCURRENCY)outcomes.push(...await Promise.all(jobs.slice(start,start+OPPORTUNITY_PROVIDER_CONCURRENCY).map(async(job:any)=>{
+    for(let start=0;start<jobs.length&&(start===0||Date.now()-started<SEC_WAVE_BUDGET_MS);start+=OPPORTUNITY_PROVIDER_CONCURRENCY)outcomes.push(...await Promise.all(jobs.slice(start,start+OPPORTUNITY_PROVIDER_CONCURRENCY).map(async(job:any)=>{
       const issuerTickers=job.company.tickers ?? [job.company.ticker];
       const missing=issuerTickers.filter((ticker:string)=>!bySymbol.has(ticker));
       const snapshots=issuerTickers.map((ticker:string)=>bySymbol.get(ticker)).filter(Boolean).map((row:any)=>JSON.parse(row.payload));
@@ -592,6 +615,9 @@ export async function processScanBatch(runId: string) {
       try{return {job,snapshots,result:await enrichSnapshotsWithSecOpportunity(snapshots,{bySymbol:marketBySymbol,benchmark:benchmarkResearch})};}
       catch(error){return {job,snapshots,error:error instanceof Error?error.message:'SEC enrichment failed',retryable:true};}
     })));
+    // Issuers whose wave did not start wait for the next tick.
+    if(retrying)remaining.unshift(...jobs.slice(outcomes.length));
+    jobs=jobs.slice(0,outcomes.length);
     const writes:any[]=[];let requests=0,success=0,failed=0,terminalFailed=0;
     for(const outcome of outcomes){
       requests+=Number.isFinite(outcome.result?.requests)?Math.max(0,Number(outcome.result.requests)):1;

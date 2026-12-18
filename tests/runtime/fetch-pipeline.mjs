@@ -7,7 +7,9 @@ import {ensureSchema,db,currentHash,insertSnapshot,readState,invalidateStateCach
 import {processScanBatch,historySkipReason} from '../../.test-build/scanner.mjs';
 import {encodeHistoryCache,decodeHistoryCache} from '../../.test-build/history-cache.mjs';
 import {marketWeekdaysBetween,applyNewerQuotes,freshQuoteShare,refreshStaleQuotes,readQuoteRefresh} from '../../.test-build/quote-refresh.mjs';
-globalThis.fetch=async input=>{throw Error(`unexpected network request: ${input}`);};
+const realFetch=globalThis.fetch;
+globalThis.fetch=async(input,init)=>{if(String(input?.url??input).startsWith('http://127.0.0.1:'))return realFetch(input,init);throw Error(`unexpected network request: ${input}`);};
+process.env.SEC_USER_AGENT??='SmallCapRadar/2.2 (contact: tests@example.com)';
 await ensureSchema();
 const base=fixtures[0],DAY=864e5,iso=days=>new Date(Date.now()-days*DAY).toISOString();
 const SOURCE='Bulk Quotes/SEC Frames + Opportunity SEC v14 · full';
@@ -165,4 +167,27 @@ test('listings not started within the history budget wait for the next tick',asy
  try{const tick=await processScanBatch('slow');assert(tick.run.offset>=6&&tick.run.offset<20,`offset ${tick.run.offset}`);assert.equal(tick.run.stage,10);}finally{sqlite.prepare=original;Date.now=realNow;}
  await db().prepare("UPDATE strategy_runs SET lease_until=0 WHERE id='slow'").run();
  assert.equal((await processScanBatch('slow')).run.stage,11);
+});
+
+test('Company Facts come from the bulk copy with its download date, widen the cursor and fall back live',async()=>{
+ await reset();
+ const fs=await import('node:fs'),os=await import('node:os'),path=await import('node:path'),{gzipSync}=await import('node:zlib'),{listenSecBulk}=await import('../../scripts/sec-bulk-server.mjs');
+ const mount=fs.mkdtempSync(path.join(os.tmpdir(),'radar-bulk-')),root=path.join(mount,'sec-bulk'),retrievedAt=iso(.2);
+ fs.mkdirSync(path.join(root,'companyfacts','g'),{recursive:true});
+ fs.writeFileSync(path.join(root,'companyfacts.json'),JSON.stringify({dataset:'companyfacts',generation:'g',lastModified:iso(.3),retrievedAt}));
+ const payload=cik=>({cik,entityName:'Synthetic',facts:{'us-gaap':{Revenues:{units:{USD:[{start:'2025-01-01',end:'2025-12-31',val:100,filed:'2026-02-01',form:'10-K',accn:'0000000000-26-000001',fy:2025,fp:'FY'}]}}}}});
+ const companies=Array.from({length:80},(_,index)=>listing(`BULK${index}`,7000+index));
+ for(const company of companies.slice(0,79))fs.writeFileSync(path.join(root,'companyfacts','g',`${String(company.cik).padStart(10,'0')}.json.gz`),gzipSync(JSON.stringify(payload(company.cik))));
+ const {server,token,url}=await listenSecBulk(mount);Object.assign(process.env,{RADAR_SEC_BULK_URL:url,RADAR_SEC_BULK_TOKEN:token});
+ const original=globalThis.fetch,live=[],skipEarlyList=id=>db().prepare('INSERT INTO raw_cache(key,source,retrieved_at,payload) VALUES(?,?,?,?)').bind(`directory-rating:v6:${id}`,'fixture',iso(0),'{"done":true}').run();
+ globalThis.fetch=async(input,init)=>{const target=String(input?.url??input);if(target.startsWith(url))return original(input,init);live.push(target);return new Response(JSON.stringify(payload(Number(target.match(/CIK(\d+)/)[1]))),{headers:{'content-type':'application/json'}});};
+ await addRun('bulk-facts',companies,{stage:5,kinds:['candidates']});await skipEarlyList('bulk-facts');
+ try{
+  const first=await processScanBatch('bulk-facts');assert.equal(first.run.stage,9,'all 80 issuers fit one tick');assert.deepEqual(live,['https://data.sec.gov/api/xbrl/companyfacts/CIK0000007079.json']);
+  const stored=JSON.parse(sqlite.prepare('SELECT payload FROM bulk_fundamentals WHERE run_id=? AND cik=7000').get('bulk-facts').payload);assert.equal(stored.revenue.observedAt,retrievedAt);
+  const liveRow=JSON.parse(sqlite.prepare('SELECT payload FROM bulk_fundamentals WHERE run_id=? AND cik=7079').get('bulk-facts').payload);assert(Date.parse(liveRow.revenue.observedAt)>Date.parse(retrievedAt),'a live answer keeps its own fetch time');
+  // Without the copy, the cursor returns to its usual width.
+  await reset();await addRun('no-bulk',companies,{stage:5,kinds:['candidates']});await skipEarlyList('no-bulk');process.env.RADAR_SEC_BULK='0';live.length=0;
+  assert.equal((await processScanBatch('no-bulk')).run.offset,36);assert.equal(live.length,36);
+ }finally{globalThis.fetch=original;server.closeAllConnections();server.close();delete process.env.RADAR_SEC_BULK;delete process.env.RADAR_SEC_BULK_URL;delete process.env.RADAR_SEC_BULK_TOKEN;fs.rmSync(mount,{recursive:true,force:true});}
 });

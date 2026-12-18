@@ -1349,6 +1349,7 @@ test('financing risk rejects incompatible periods and replaces unsupported legac
  assert.equal(applyFinancingRisk({...snapshot,securityType:'preferred'}).deathSpiral,'unknown');
 });
 test('Form 4 verifies issuer, security, transaction window, full totals and amendments',async()=>{
+ // A filed accession never changes, so each altered document uses a new one.
  const original=globalThis.fetch,cik=9999995,asOf='2026-09-30T23:59:59.999Z';
  const payload={cik,filings:{recent:{form:['4','10-Q'],accessionNumber:['0000999995-26-000001','0000999995-25-000002'],primaryDocument:['f4.xml','q.htm'],filingDate:['2026-09-20','2025-09-20']}}};
  const transaction=(title,date='2026-09-19')=>'<nonDerivativeTransaction><securityTitle><value>'+title+'</value></securityTitle><transactionCoding><transactionCode>P</transactionCode></transactionCoding><transactionAcquiredDisposedCode><value>A</value></transactionAcquiredDisposedCode><transactionDate><value>'+date+'</value></transactionDate><transactionShares><value>10</value></transactionShares><transactionPricePerShare><value>2</value></transactionPricePerShare></nonDerivativeTransaction>';
@@ -1356,10 +1357,10 @@ test('Form 4 verifies issuer, security, transaction window, full totals and amen
  globalThis.fetch=async()=>new Response(xml);
  try{
   let result=await fetchInsiderPurchases(cik,asOf,payload);assert.equal(result.coverage.state,'complete');assert.equal(result.purchases.length,20);assert.equal(result.observedPurchaseValue,500);assert.equal(result.observedPurchaseSources.length,1);assert.equal(result.observedPurchaseSources[0].contentHash,result.purchases[0].contentHash);assert.match(result.purchases[0].contentHash,/^[a-f0-9]{64}$/);
-  xml=xml.replace('<issuerCik>'+cik+'</issuerCik>','<issuerCik>1</issuerCik>');result=await fetchInsiderPurchases(cik,asOf,payload);assert.equal(result.coverage.state,'partial');assert.equal(result.observedPurchaseValue,0);
+  xml=xml.replace('<issuerCik>'+cik+'</issuerCik>','<issuerCik>1</issuerCik>');payload.filings.recent.accessionNumber[0]='0000999995-26-000011';result=await fetchInsiderPurchases(cik,asOf,payload);assert.equal(result.coverage.state,'partial');assert.equal(result.observedPurchaseValue,0);
   xml='<ownershipDocument><issuer><issuerCik>'+cik+'</issuerCik></issuer><reportingOwner></reportingOwner>'+transaction('Common Stock','2026-10-01')+'</ownershipDocument>';
-  result=await fetchInsiderPurchases(cik,asOf,payload);assert.equal(result.coverage.state,'partial');assert.equal(result.observedPurchaseValue,0);
-  xml=xml.replace('2026-10-01','2026-09-19');
+  payload.filings.recent.accessionNumber[0]='0000999995-26-000012';result=await fetchInsiderPurchases(cik,asOf,payload);assert.equal(result.coverage.state,'partial');assert.equal(result.observedPurchaseValue,0);
+  xml=xml.replace('2026-10-01','2026-09-19');payload.filings.recent.accessionNumber[0]='0000999995-26-000013';
   const amended=structuredClone(payload);amended.filings.recent.form.push('4/A');amended.filings.recent.accessionNumber.push('0000999995-26-000003');amended.filings.recent.primaryDocument.push('amend.xml');amended.filings.recent.filingDate.push('2026-09-25');
   result=await fetchInsiderPurchases(cik,asOf,amended);assert.equal(result.coverage.state,'partial');assert.equal(result.observedPurchaseValue,0);assert.match(result.coverage.message,/amendments/);
  }finally{globalThis.fetch=original;}
