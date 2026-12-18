@@ -78,7 +78,11 @@ function gradeFactors(original:Snapshot,horizonMonths:number,replayTrace:boolean
   }
   const conflicts=modelFactorConflicts(snapshot,factor.id);
   const graded=table.filter(item=>item.factor===factor.id).map(spec=>gradeComponent(spec,applicable?metrics.read(spec.metric):{value:null,sources:[],reason:'issuer-instrument-inapplicable'},snapshot,metrics,conflictAffectsKeys(conflicts,METRIC_DEPENDENCIES[spec.metric])));
-  output[factor.id]=factorEvidence(factor.id,graded,conflicts,metrics.model,applicable);
+  // Less than a year of cash at the current burn caps downside risk however
+  // clean the other parts look: 10 × years of cash (six months → at most 5).
+  const runway=factor.id==='downsideRisk'&&applicable?metrics.read('runway'):null;
+  const cap=runway&&runway.value!==null&&runway.value<1?{grade:hundredths(10*Math.max(0,runway.value)),years:runway.value,sources:runway.sources}:undefined;
+  output[factor.id]=factorEvidence(factor.id,graded,conflicts,metrics.model,applicable,cap);
   availability?.push({factorId:factor.id,factorWeight:factor.weight,applicable,components:graded.map(item=>({
    componentId:item.spec.id,label:item.spec.label,weight:item.spec.weight,optional:!!item.spec.optional,
    state:item.grade!==null?'usable':applicable&&!item.blocked?'missing':'withheld',gradeState:item.grade===null?'unavailable':item.grade===0?'zero':'positive',
@@ -109,7 +113,7 @@ function inputReasons(snapshot:Snapshot,item:Graded):AvailabilityReason[] {
 }
 const INSPECTED=new Set(['price','marketCap','revenue','netIncome','fcf','cash','debt','return12m','low52w','high52w','ma30w','dilution','revenueGrowth','grossMargin','operatingMarginTrend']);
 
-function factorEvidence(id:OpportunityFactorId,graded:Graded[],conflicts:string[],model:RatingModelId|null,applicable:boolean):OpportunityEvidence {
+function factorEvidence(id:OpportunityFactorId,graded:Graded[],conflicts:string[],model:RatingModelId|null,applicable:boolean,cap?:{grade:number;years:number;sources:Provenance[]}):OpportunityEvidence {
  const observed=graded.filter(item=>item.grade!==null),weight=(items:Graded[])=>items.reduce((sum,item)=>sum+observedShare(item),0);
  // Optional parts join both sides only when reported; parts that had partial
  // data (Piotroski checks) count for the share that was actually observed.
@@ -117,12 +121,12 @@ function factorEvidence(id:OpportunityFactorId,graded:Graded[],conflicts:string[
  const coveragePct=obtainable?Math.floor(found/obtainable*10000+1e-7)/100:0;
  const missing=graded.filter(item=>item.grade===null&&!item.spec.optional).map(item=>item.spec.label);
  return {
-  score:found?hundredths(observed.reduce((sum,item)=>sum+item.grade!*observedShare(item),0)/found):0,
+  score:found?Math.min(hundredths(observed.reduce((sum,item)=>sum+item.grade!*observedShare(item),0)/found),cap?.grade??10):0,
   proxy:true,coveragePct,confidence:'low',conflicts,
   sources:[...new Map(observed.flatMap(item=>item.reading.sources).map(source=>[JSON.stringify(source),source] as const)).values()],
   rationale:!applicable?'لا يوجد نموذج مالي مناسب لهذه الورقة، فلا تُحسب لها درجة.'
-   :`${RATING_MODEL_LABELS[model!]}. المدخلات المتاحة ${coveragePct}% من المدخلات الممكنة لهذا العامل، والدرجة محسوبة من المتاح فقط.${missing.length?` غير متاح: ${missing.join('، ')}.`:''}${conflicts.length?' حُجبت الأجزاء التي تتعارض مصادرها.':''}`,
-  calculation:{rubricId:`${id}-model-v6-sector`,inputs:[{name:'model',value:model??'none'},...graded.flatMap(item=>[
+   :`${RATING_MODEL_LABELS[model!]}. المدخلات المتاحة ${coveragePct}% من المدخلات الممكنة لهذا العامل، والدرجة محسوبة من المتاح فقط.${missing.length?` غير متاح: ${missing.join('، ')}.`:''}${conflicts.length?' حُجبت الأجزاء التي تتعارض مصادرها.':''}${cap&&found?` النقد يكفي أقل من سنة بمعدل الحرق الحالي، فالحد الأعلى ${cap.grade}/10.`:''}`,
+  calculation:{rubricId:`${id}-model-v6-sector`,inputs:[{name:'model',value:model??'none'},...(cap?[{name:'runway-cap:years',value:shown(cap.years)},{name:'runway-cap:grade',value:cap.grade}]:[]),...graded.flatMap(item=>[
    {name:`${item.spec.id}:weight`,value:item.spec.weight},
    {name:`${item.spec.id}:grade`,value:item.grade===null?!applicable?'not-applicable':item.blocked?'withheld-conflict':`missing:${item.reading.reason??'component-requirement-unmet'}`:shown(item.grade)},
    ...(item.grade===null?[]:[

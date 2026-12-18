@@ -7,6 +7,8 @@ import type {MetricId,PeerFamily} from './sector-models';
 export const INDUSTRY_GRADES_VERSION='industry-percentiles-v1' as const;
 /** Distinct issuers, the company itself included, needed at a SIC level. */
 export const MINIMUM_INDUSTRY_ISSUERS=10;
+/** Peer ranks are shrunk toward 5 with weight n/(n+this). */
+export const PEER_SHRINK_ISSUERS=10;
 export type SicLevel=4|3|2;
 export type IndustryObservation={symbol:string;cik:number;family:PeerFamily;sic:number;end:string;metrics:Partial<Record<MetricId,number>>};
 export type IndustryDistribution={version:typeof INDUSTRY_GRADES_VERSION;key:string;level:SicLevel;issuers:number;metrics:Partial<Record<MetricId,number[]>>};
@@ -87,6 +89,8 @@ export function industryGrade(context:IndustryContext|undefined,family:PeerFamil
  if(!context||context.version!==INDUSTRY_GRADES_VERSION||context.family!==family||context.sic!==sic||!item
   ||item.value!==roundMetric(value)||!Number.isInteger(item.count)||item.count<MINIMUM_INDUSTRY_ISSUERS
   ||!Number.isInteger(item.below)||!Number.isInteger(item.equal)||item.below<0||item.equal<0||item.below+item.equal>item.count||!levels.includes(item.level))return null;
- const percentile=(item.below+item.equal/2)/item.count;
- return {grade:10*(higherIsBetter?percentile:1-percentile),count:item.count,level:item.level};
+ const percentile=(item.below+item.equal/2)/item.count,raw=10*(higherIsBetter?percentile:1-percentile);
+ // A rank among few peers is weak evidence, so it is pulled toward the middle
+ // in proportion to the group size: weight n/(n+PEER_SHRINK_ISSUERS).
+ return {grade:5+(raw-5)*item.count/(item.count+PEER_SHRINK_ISSUERS),count:item.count,level:item.level};
 }

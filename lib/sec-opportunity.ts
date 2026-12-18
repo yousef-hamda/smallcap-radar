@@ -581,6 +581,9 @@ const INSTANT_TAGS = {
  * lessor or utility, so their reported total comes first. */
 const TOTAL_REVENUE_TAGS = ['Revenues', 'RevenuesNetOfInterestExpense', 'RegulatedAndUnregulatedOperatingRevenue', 'ElectricUtilityRevenue', 'RealEstateRevenueNet', 'Revenue', ...REVENUE_TAGS];
 
+/** Flows kept per fiscal year so a single unusual year can be told apart from the company's record. */
+export const HISTORY_FACT_IDS = ['revenue', 'netIncome', 'grossProfit', 'operatingIncome', 'operatingCashFlow', 'capex'] as const;
+export type HistoryFactId = typeof HISTORY_FACT_IDS[number];
 export type ModelFactId = keyof typeof FLOW_TAGS | keyof typeof INSTANT_TAGS | 'revenue' | 'capex' | 'debt';
 export type SecModelFacts = {
   version: 'sec-model-facts-v1'; cik: number; unit: string;
@@ -593,6 +596,8 @@ export type SecModelFacts = {
   result?: { basis: 'quarter' | 'annual'; end: string; priorEnd: string; netIncome: number; priorNetIncome: number; tag: string; availableAt: string };
   /** Up to three latest fiscal years of net income from one concept. */
   annualNetIncome: Array<{ end: string; value: number }>;
+  /** Up to four latest fiscal years, each flow from the concept the current window uses. */
+  annual?: Array<{ end: string } & Partial<Record<HistoryFactId, number>>>;
   /** Undimensioned cover-page count; companies with several classes usually have none. */
   coverShares?: { value: number; end: string; filed: string; accession: string };
   conflicts: string[];
@@ -687,6 +692,7 @@ export function buildSecModelFacts(cik: number, payload: unknown, asOf: string, 
   }
   const incomeTag = cells.netIncome?.tag;
   const annualNetIncome = incomeTag ? annualEnds.flatMap(date => { const cell = annualRow(incomeTag, date); return cell ? [{ end: date, value: cell.value }] : []; }).slice(-3) : [];
+  const annual = annualEnds.slice(-4).map(date => ({ end: date, ...Object.fromEntries(HISTORY_FACT_IDS.flatMap(id => { const tag = cells[id]?.tag; const cell = tag && !tag.includes('+') ? annualRow(tag, date) : null; return cell ? [[id, cell.value]] : []; })) })).filter(row => Object.keys(row).length > 1);
   const used = [...Object.values(cells), ...Object.values(before)];
   const result = latestResult(tag => raw(tag, unit), newest, span);
   const cover = coverPageShares(facts, raw, newest);
@@ -695,7 +701,7 @@ export function buildSecModelFacts(cik: number, payload: unknown, asOf: string, 
     availableAt: `${used.map(cell => cell.filed).sort().at(-1)}T23:59:59Z`, retrievedAt,
     current: Object.fromEntries(Object.entries(cells).map(([id, cell]) => [id, cell.value])), prior: Object.fromEntries(Object.entries(before).map(([id, cell]) => [id, cell.value])),
     tags: Object.fromEntries(Object.entries(cells).map(([id, cell]) => [id, cell.tag])),
-    annualNetIncome, ...(result ? { result } : {}), ...(cover ? { coverShares: cover } : {}), conflicts: [...conflicts].slice(0, 12),
+    annualNetIncome, ...(annual.length ? { annual } : {}), ...(result ? { result } : {}), ...(cover ? { coverShares: cover } : {}), conflicts: [...conflicts].slice(0, 12),
   };
 }
 

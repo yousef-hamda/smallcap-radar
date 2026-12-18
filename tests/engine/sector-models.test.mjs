@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {evaluateOpportunity,isCurrentOpportunityEvaluation} from '../../.test-build/opportunity-engine.mjs';
 import {CURVES,RATING_MODELS,gradeOnCurve,businessKindForSic} from '../../.test-build/sector-models.mjs';
-import {buildIndustryContext,buildIndustryDistributions,industryGrade,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS} from '../../.test-build/industry-grades.mjs';
+import {buildIndustryContext,buildIndustryDistributions,industryGrade,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS,PEER_SHRINK_ISSUERS} from '../../.test-build/industry-grades.mjs';
 import {industryObservation,readCompanyMetrics} from '../../.test-build/opportunity-metrics.mjs';
 import {opportunityDataCoverage,opportunityEffectiveWeights,opportunityPointsTotal,ratingArithmeticValid} from '../../.test-build/opportunity-spec.mjs';
 import {RATING_TIER,ratingStatusForCoverage} from '../../.test-build/rating-status.mjs';
@@ -143,7 +143,7 @@ test('industry percentiles: distinct issuers, mid-rank ties, outliers by rank an
  const unique=uniqueIndustryIssuers(rows);assert.equal(unique.length,12,'one vote per issuer');assert.equal(unique.find(item=>item.cik===2).metrics['cash-debt'],undefined,'a company ratio the listings disagree on is dropped');
  const distributions=buildIndustryDistributions(rows),context=buildIndustryContext(observation(1,3571,.1),distributions);
  assert.equal(context.metrics['profit-margin'].level,4);assert.equal(context.metrics['profit-margin'].count,12);assert.equal(context.metrics['profit-margin'].equal,5,'the four ties plus the issuer at 0.10');
- const tie=industryGrade(context,'operating',3571,'profit-margin',.1,true);assert.ok(Math.abs(tie.grade-10*(6+2.5)/12)<1e-12);
+ const tie=industryGrade(context,'operating',3571,'profit-margin',.1,true);assert.ok(Math.abs(tie.grade-(5+(10*(6+2.5)/12-5)*12/(12+PEER_SHRINK_ISSUERS)))<1e-12,'mid-rank, shrunk toward the middle by group size');
  assert.equal(industryGrade(context,'operating',3571,'profit-margin',.11,true),null,'a saved position for another value is ignored');
  const outlier=buildIndustryContext(observation(1,3571,.1),buildIndustryDistributions([...rows,observation(99,3571,1e9)]));
  assert.equal(outlier.metrics['profit-margin'].below,context.metrics['profit-margin'].below,'an extreme peer moves nobody by more than one rank');
@@ -242,4 +242,34 @@ test('asset-holding companies: a balance sheet mostly in digital assets gets no 
  assert.equal(industryObservation(holder),null,'it is not a peer of the companies either');
  const small=company({sic:6199,cap:2000,current:{revenue:600,netIncome:150,assets:2000,equity:900,digitalAssets:200},prior:{revenue:500,netIncome:120}});
  assert.equal(evaluateOpportunity(small).businessKind,'financial','a minor holding does not change the model');
+});
+
+test('small peer groups count less: the same top rank moves the grade less among 10 than among 100',()=>{
+ const context=count=>({version:'industry-percentiles-v1',family:'operating',sic:3571,metrics:{'profit-margin':{value:.3,level:4,count,below:count-1,equal:1}}});
+ const few=industryGrade(context(10),'operating',3571,'profit-margin',.3,true).grade,many=industryGrade(context(100),'operating',3571,'profit-margin',.3,true).grade;
+ assert.ok(few<many&&few>5&&many<10);assert.ok(Math.abs(few-(5+(9.5-5)*10/20))<1e-12);
+});
+
+test('one unusual year is held to the company record, and a current collapse still counts in full',()=>{
+ const annual=[{end:'2023-06-30',revenue:100,netIncome:-10,grossProfit:40,operatingIncome:-12,operatingCashFlow:-5,capex:2},{end:'2024-06-30',revenue:105,netIncome:-8,grossProfit:42,operatingIncome:-9,operatingCashFlow:-4,capex:2},{end:'2025-06-30',revenue:110,netIncome:-6,grossProfit:45,operatingIncome:-7,operatingCashFlow:-2,capex:2}];
+ const spike=company({cap:500,current:{revenue:600,grossProfit:540,operatingIncome:300,netIncome:280,operatingCashFlow:260,capex:5,cash:300,assets:600,equity:500},prior:{revenue:110,grossProfit:45,operatingIncome:-7,netIncome:-6,operatingCashFlow:-2}});
+ const plain=readCompanyMetrics(spike);spike.opportunityResearch.modelFacts.annual=annual;const held=readCompanyMetrics(spike);
+ for(const metric of ['profit-margin','fcf-margin','gross-margin','growth','margin-trend'])assert.ok(held.read(metric).value<plain.read(metric).value,`${metric} is held to the record`);
+ assert.match(held.read('profit-margin').note,/سنة استثنائية/);
+ const good=evaluateOpportunity(company({cap:500,current:{revenue:600,grossProfit:540,operatingIncome:300,netIncome:280,operatingCashFlow:260,capex:5,cash:300,assets:600,equity:500},prior:{revenue:110,grossProfit:45,operatingIncome:-7,netIncome:-6,operatingCashFlow:-2}})).score;
+ assert.ok(evaluateOpportunity(spike).score<good,'the windfall year alone no longer earns the top grades');
+ const collapse=company({cap:500,current:{revenue:100,grossProfit:20,netIncome:-30,operatingCashFlow:-20,capex:1,cash:50,assets:300,equity:200},prior:{revenue:110}});
+ collapse.opportunityResearch.modelFacts.annual=[{end:'2024-06-30',revenue:120,netIncome:30,grossProfit:60},{end:'2025-06-30',revenue:110,netIncome:25,grossProfit:55}];
+ assert.equal(readCompanyMetrics(collapse).read('gross-margin').value,.2,'a better record never lifts a worse current window');
+});
+
+test('less than a year of cash caps downside risk; loss-makers are ranked on valuation against the whole sector',()=>{
+ const short=company({cap:400,current:{revenue:100,grossProfit:60,netIncome:-40,operatingCashFlow:-60,capex:0,cash:30,debt:0,assets:200,equity:150},prior:{revenue:90,netIncome:-50,operatingCashFlow:-70}});
+ const downside=evaluateOpportunity(short).factors.find(item=>item.id==='downsideRisk');
+ assert.ok(downside.score<=5,`six months of cash caps downside at 5, got ${downside.score}`);assert.equal(downside.calculation.inputs.find(item=>item.name==='runway-cap:grade').value,5);
+ const long=company({cap:400,current:{revenue:100,grossProfit:60,netIncome:-40,operatingCashFlow:-60,capex:0,cash:300,debt:0,assets:500,equity:450},prior:{revenue:90,netIncome:-50,operatingCashFlow:-70}});
+ assert.equal(evaluateOpportunity(long).factors.find(item=>item.id==='downsideRisk').calculation.inputs.find(item=>item.name==='runway-cap:grade'),undefined);
+ const profitable=industryObservation(operating.strong()),loser=industryObservation(short);
+ assert.equal(profitable.family,loser.family,'one peer family for profitable and loss-making operating companies');
+ assert.ok('price-sales' in profitable.metrics,'profitable companies are in the loss-makers\' valuation distribution');
 });

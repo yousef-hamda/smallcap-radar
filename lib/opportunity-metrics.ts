@@ -339,6 +339,44 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
   const items=keys.map(key=>inspectObservation(snapshot,key)),failed=items.findIndex(item=>item.value===null);
   return failed>=0?missing(items[failed].reason!,keys[failed]):{value:null,grade:calculate(...items.map(item=>item.value!)),sources:keys.map(key=>snapshot.provenance[key])};
  };
+ // One unusual year must not carry a top grade by itself. Each of these ratios
+ // is read as the lower of the current window and the median of the current
+ // window with the company's own earlier fiscal years (same concepts). A
+ // collapse in the current window therefore still counts in full, while a
+ // windfall year is held to the company's record. Without earlier years the
+ // current window stands: the record cannot be invented.
+ const record=(facts?.annual??[]).filter(row=>row.end<facts!.end).slice(-3);
+ const yearFcf=(row:typeof record[number])=>finite(row.operatingCashFlow)&&finite(row.capex)?row.operatingCashFlow-Math.abs(row.capex):undefined;
+ const yearRatio=(top:number|undefined,row:typeof record[number])=>finite(top)&&finite(row.revenue)&&row.revenue>0?top/row.revenue:undefined;
+ const history:Partial<Record<MetricId,(row:typeof record[number],index:number)=>number|undefined>>={
+  'profit-margin':row=>yearRatio(row.netIncome,row),
+  'fcf-margin':row=>yearRatio(yearFcf(row),row),
+  'gross-margin':row=>yearRatio(row.grossProfit,row),
+  'cash-conversion':row=>{const fcf=yearFcf(row);if(!finite(fcf)||!finite(row.netIncome)||!finite(row.revenue)||row.revenue<=0)return undefined;const margin=row.netIncome/row.revenue;return fcf/Math.max(row.netIncome,.02*row.revenue)*clamp((margin+.02)/.04,0,1);},
+  growth:(row,index)=>{const previous=record[index-1];return index>0&&finite(row.revenue)&&finite(previous?.revenue)&&previous.revenue>0&&Math.abs(days(previous.end,row.end)-365)<=12?row.revenue/previous.revenue-1:undefined;},
+ };
+ const median=(values:number[])=>{const sorted=[...values].sort((a,b)=>a-b),middle=sorted.length>>1;return sorted.length%2?sorted[middle]:(sorted[middle-1]+sorted[middle])/2;};
+ for(const [metric,read] of Object.entries(history) as Array<[MetricId,(row:typeof record[number],index:number)=>number|undefined]>){
+  const base=readers[metric];
+  readers[metric]=()=>{
+   const reading=base();
+   if(reading.value===null||reading.grade!==undefined)return reading;
+   const past=record.map(read).filter(finite);
+   if(!past.length)return reading;
+   const steady=Math.min(reading.value,median([reading.value,...past]));
+   return steady<reading.value?{...reading,value:steady,sources:[...reading.sources,...cite()],note:`سنة استثنائية: استُخدم وسيط سجل الشركة (${past.length+1} فترات) بدل ${Math.round(reading.value*1000)/10}%`}:reading;
+  };
+ }
+ // The operating-margin change starts from the same steadied margin.
+ const trend=readers['margin-trend'];
+ readers['margin-trend']=()=>{
+  const reading=trend();
+  if(reading.value===null||!finite(now.operatingIncome)||!finite(now.revenue)||now.revenue<=0||!finite(before.operatingIncome)||!finite(before.revenue)||before.revenue<=0)return reading;
+  const past=record.map(row=>yearRatio(row.operatingIncome,row)).filter(finite),current=now.operatingIncome/now.revenue;
+  if(!past.length)return reading;
+  const steady=Math.min(current,median([current,...past]));
+  return steady<current?{...reading,value:steady-before.operatingIncome/before.revenue,note:'سنة استثنائية: هامش التشغيل الحالي محسوب بوسيط سجل الشركة'}:reading;
+ };
  const known=new Map<MetricId,MetricReading>();
  return {kind,sic,model,heldShare,read:metric=>{let reading=known.get(metric);if(!reading){reading=readers[metric]();known.set(metric,reading);}return reading;}};
 }
