@@ -4,6 +4,7 @@ import {maintainHistoricalStorage} from './snapshot-archive';
 import {db,ensureSchema,currentHash,advanceRunEvaluationsBatch,publishResearchFitRankProjectionBatch,publishRunAggregatesBatch} from './storage';
 import {opportunitySpecHash} from './opportunity-spec';
 import {processScanBatch,startScan} from './scanner';
+import {scoreboardTick} from './scoreboard';
 
 const EVALUATION_BUDGET_MS=15_000;
 
@@ -45,6 +46,9 @@ export async function scheduledScanTick(now=Date.now(),capacity?:{reusableBytes:
  // Keep archival writes out of active scan ticks; scan checkpoints and source
  // acquisition share the same single SQLite volume.
  const maintenance=active?null:await maintainHistoricalStorage(25);
+ // Record each newly published list and later prices for it. Bounded, never
+ // throws, and checks for work at most every ten minutes when there is none.
+ const scoreboard=await scoreboardTick(now);
  if(!id) {
   const availableBytes=(capacity?.reusableBytes??0)+(capacity?.filesystemFreeBytes??0);
   if(maintenance?.more&&availableBytes<512*1024*1024)return {maintenance};
@@ -55,5 +59,5 @@ export async function scheduledScanTick(now=Date.now(),capacity?:{reusableBytes:
   id=(await startScan('full')).id;
  }
  const result=await processScanBatch(String(id));
- return {...result,...(maintenance?{maintenance}:{}),...(projectionPublication?{projectionPublication}:{}),...(aggregatePublication?{aggregatePublication}:{})};
+ return {...result,...(maintenance?{maintenance}:{}),...(scoreboard?{scoreboard}:{}),...(projectionPublication?{projectionPublication}:{}),...(aggregatePublication?{aggregatePublication}:{})};
 }
