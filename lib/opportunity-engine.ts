@@ -67,6 +67,10 @@ export type OpportunityEvaluation = {
     counted?: boolean;
     /** Percent of this listing's final score carried by the factor. */
     effectiveWeight?: number;
+    /** True when the factor carries no part of this listing's score. */
+    excluded?: boolean;
+    /** Plain names of the factor's inputs that were not observed. */
+    missingInputs?: string[];
     score: number;
     points: number;
     evidenced: boolean;
@@ -350,7 +354,7 @@ export function evaluateOpportunity(
   const ratingStatus: RatingStatus = instrumentExcluded || shell ? 'not-rated' : ratingStatusForCoverage(dataCoveragePct);
   const scored = ratingStatus === 'rated' || ratingStatus === 'partial';
   // Without a rating there are no points; factor grades stay as diagnostics.
-  const factors = graded.map((factor, index) => ({ ...factor, effectiveWeight: weights[index], points: scored ? opportunityFactorPoints(factor.score, weights[index]) : 0 }));
+  const factors = graded.map((factor, index) => ({ ...factor, effectiveWeight: weights[index], excluded: weights[index] === 0, missingInputs: missingFactorInputs(factor.calculation?.inputs ?? []), points: scored ? opportunityFactorPoints(factor.score, weights[index]) : 0 }));
 
   const coveragePct = evidencedWeight;
   const algorithmicCoveragePct = Math.round(factors.reduce((total, factor) => total + (factor.algorithmicCoveragePct * factor.weight / 100), 0) * 100) / 100;
@@ -446,6 +450,11 @@ function evaluationFingerprint(value: unknown) {
 }
 
 /** Validate persisted shape and arithmetic, not merely a matching version label. */
+/** Components traced as missing, withheld or not applicable, by plain name. */
+function missingFactorInputs(inputs: ReadonlyArray<{ name: string; value: unknown }>): string[] {
+  return inputs.filter(item => item.name.endsWith(':grade') && typeof item.value === 'string').map(item => item.name.slice(0, -6));
+}
+
 export function isCurrentOpportunityEvaluation(value: unknown): value is OpportunityEvaluation {
   if (!value || typeof value !== 'object') return false;
   const evaluation = value as OpportunityEvaluation;
@@ -459,6 +468,8 @@ export function isCurrentOpportunityEvaluation(value: unknown): value is Opportu
     && (evaluation.ratingModel === null || (typeof evaluation.ratingModel === 'string' && evaluation.ratingModel in RATING_MODEL_LABELS))
     && evaluation.factors.every(factor => !!factor.calculation?.rubricId && factor.calculation.inputs.length > 0
       // Catalysts enter the score only with their reviewed-event calculation.
+      && factor.excluded === (factor.effectiveWeight === 0)
+      && Array.isArray(factor.missingInputs) && JSON.stringify(factor.missingInputs) === JSON.stringify(missingFactorInputs(factor.calculation?.inputs ?? []))
       && factor.counted === (factor.id !== 'catalysts' || (factor.calculation.rubricId === 'catalysts-v2-explicit-units' && factor.evidenced)));
 }
 

@@ -68,7 +68,7 @@ test('every sector model rates a strong synthetic company well above a weak one 
   assert.equal(good.ratingModel,model,`${model}: strong model`);assert.equal(bad.ratingModel,model,`${model}: weak model`);
   assert.notEqual(good.ratingStatus,'insufficient',`${model} strong coverage ${good.dataCoveragePct}`);assert.notEqual(bad.ratingStatus,'insufficient',`${model} weak coverage ${bad.dataCoveragePct}`);
   assert.ok(good.score>=60,`${model} strong ${good.score}`);assert.ok(bad.score<=35,`${model} weak ${bad.score}`);
-  for(const result of [good,bad]){assert.equal(isCurrentOpportunityEvaluation(result),true);assert.doesNotMatch(result.ratingNote,/احتمال (?!ربح)/);assert.match(result.ratingNote,/ليست احتمال ربح/);}
+  for(const result of [good,bad]){assert.equal(isCurrentOpportunityEvaluation(result),true);assert.equal(result.factors.find(item=>item.id==='catalysts').excluded,true);assert.ok(result.factors.every(item=>item.excluded===(item.effectiveWeight===0)&&Array.isArray(item.missingInputs)));assert.doesNotMatch(result.ratingNote,/احتمال (?!ربح)/);assert.match(result.ratingNote,/ليست احتمال ربح/);}
  }
 });
 
