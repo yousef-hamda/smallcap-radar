@@ -8,7 +8,7 @@ import {opportunityDataCoverage,opportunityEffectiveWeights,opportunityPointsTot
 import {RATING_TIER,ratingStatusForCoverage} from '../../.test-build/rating-status.mjs';
 import {buildSecModelFacts,proveEquityCapitalization,secAnnualShareChange} from '../../.test-build/sec-opportunity.mjs';
 import {hasReviewedEquityCapitalization} from '../../.test-build/opportunity-thesis.mjs';
-import {hasVerifiedShareRatio,reviewShareSplits} from '../../.test-build/research.mjs';
+import {hasVerifiedShareRatio,reviewShareSplits,scanEvidenceAsOf} from '../../.test-build/research.mjs';
 
 const asOf='2026-10-03T12:00:00Z';
 const quote={source:'Fixture completed close',url:'https://example.test/quote',periodEnd:'2026-10-02',availableAt:'2026-10-02T21:00:00Z',retrievedAt:asOf,currency:'USD',rightsStatus:'licensed',confidence:'high'};
@@ -220,4 +220,17 @@ test('reverse splits are reconciled, and a split near a reported date is never c
  assert.equal(readCompanyMetrics(unreviewed).read('dilution').value,null);
  const payload={cik:1,facts:{dei:{EntityCommonStockSharesOutstanding:{units:{shares:[{end:'2025-07-25',val:100,filed:'2025-08-01',accn:'a',form:'10-Q'},{end:'2026-07-25',val:110,filed:'2026-08-01',accn:'b',form:'10-Q'},{end:'2025-07-25',val:1000,filed:'2026-08-01',accn:'b',form:'10-Q'}]}}}}};
  const change=secAnnualShareChange(1,payload,asOf,asOf);assert.ok(Math.abs(change.ratio-1.1)<1e-12,'the first-filed count is used, not a later restatement');
+});
+
+test('scan clock: split evidence fetched during the stage makes dilution observable instead of rejected as future data',()=>{
+ const stage='2026-10-03T12:00:00.000Z',fetched='2026-10-03T12:04:00.000Z';
+ const raw={...sec({source:'SEC reported share ratio; corporate actions unverified',periodStart:'2025-06-30'}),dependencies:[sec({periodStart:undefined,periodEnd:'2025-06-30',availableAt:'2025-08-01T00:00:00Z'}),sec({periodStart:undefined})]};
+ const history={...chart,retrievedAt:fetched};
+ const row=asOf=>({symbol:'SYN',asOf,shareCountRatio:1.04,dilution:.04,splitAdjusted:false,provenance:{shareCountRatio:raw,dilution:raw}});
+ assert.equal(hasVerifiedShareRatio(reviewShareSplits(row(stage),[],'2025-06-01','2026-10-02',history)),false,'the old stage clock rejected its own evidence');
+ assert.equal(scanEvidenceAsOf(stage,fetched),fetched);assert.equal(scanEvidenceAsOf(fetched,stage),fetched);assert.equal(scanEvidenceAsOf(stage,undefined),stage);
+ const reviewed=reviewShareSplits(row(scanEvidenceAsOf(stage,fetched)),[],'2025-06-01','2026-10-02',history);
+ assert.equal(hasVerifiedShareRatio(reviewed),true);assert.ok(Math.abs(reviewed.dilution-.04)<1e-12);
+ const unsure=reviewShareSplits(row(scanEvidenceAsOf(stage,fetched)),null,'2025-06-01','2026-10-02',history);
+ assert.equal(hasVerifiedShareRatio(unsure),false,'missing split events are never read as none');
 });

@@ -162,3 +162,10 @@ export function opportunityHistoryMetrics(rows:{date:string;close:number;low?:nu
  const ma30w=ma30Weeks(valid.map((r)=>({date:r.date,close:r.close})),asOf);
  return {return12m,low52w,ma30w};
 }
+
+/** The snapshot clock after a history fetch: the later of the stage clock and
+ * the fetch time, so evidence retrieved in this stage is never "from the future". */
+export function scanEvidenceAsOf(now: string, retrievedAt: string | undefined): string {
+  const fetched = retrievedAt ? Date.parse(retrievedAt) : Number.NaN;
+  return Number.isFinite(fetched) && fetched > Date.parse(now) ? new Date(fetched).toISOString() : now;
+}

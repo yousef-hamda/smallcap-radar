@@ -6,7 +6,7 @@ import {factsPredateFiling,readSecBulk,secBulkCopy} from './sec-bulk-client';
 import {persistSecFinancialSource,secFinancialSourceCapacityAvailable,SEC_FINANCIAL_SOURCE_MAX_BYTES} from './sec-filing-sources';
 import { reserveProviderRequest } from './provider-quota';
 import type { Snapshot, Provenance, InsiderPurchase, SecFilingResearch } from './engine';
-import { completedSessionQuote, ma30Weeks, reviewShareSplits } from './research';
+import { completedSessionQuote, ma30Weeks, reviewShareSplits, scanEvidenceAsOf } from './research';
 import { observations, latestInstant, trailingAnnual, provenance, REVENUE_TAGS } from './sec';
 import bundledUniverse from './universe.generated.json';
 import quickCache from './quick-cache.generated.json';
@@ -18,7 +18,7 @@ import type {DirectoryCompany} from './directory';
 import { translateSnapshotContent } from './translation';
 import { applyFinancingRisk } from './financing-risk';
 import { derivedEvidence } from './evidence';
-import { applySecModelResearch, buildSecEarningsQualityAssessment, buildSecFinancialStrengthInputs, classifySecCompanyFacts, classifySecIssuerModel } from './sec-opportunity';
+import { applySecModelResearch, type SplitEventHistory, buildSecEarningsQualityAssessment, buildSecFinancialStrengthInputs, classifySecCompanyFacts, classifySecIssuerModel } from './sec-opportunity';
 import { buildTechnicalTimingResearch } from './opportunity-market';
 import { secUserAgent } from './sec-user-agent';
 import {alignSnapshotFinancials} from './financial-integrity';
@@ -1049,10 +1049,11 @@ export async function companySnapshot(company: Company, options: { includeOpport
   const form8KItemIndexPromise=options.includeOpportunityResearch?filingsPromise.then(payload=>{const indexAsOf=new Date().toISOString();return fetchSec8KItemIndex(payload,company.cik,indexAsOf,indexAsOf).catch(error=>({providerStatus:'unavailable' as const,selectedDocuments:0,fetchedDocuments:0,failedDocuments:0,truncatedDocuments:0,items:[],limitations:[`Bounded SEC 8-K item scan failed: ${error instanceof Error?error.message:'provider request failed'}`]}));}):Promise.resolve(undefined);
   const financialSourceIndexPromise=options.includeOpportunityResearch?filingsPromise.then(payload=>fetchSecFinancialFilingSources(payload,company.cik,new Date().toISOString()).catch(error=>({providerStatus:'unavailable' as const,selectedDocuments:0,fetchedDocuments:0,failedDocuments:0,truncatedDocuments:0,items:[],limitations:[`SEC financial report source capture failed: ${error instanceof Error?error.message:'provider request failed'}`]}))):Promise.resolve(undefined);
   const insiderPromise = fetchInsiderPurchases(company.cik,now);
-  let history: NonNullable<Snapshot['history']> = [], historyUrl = NASDAQ_SCREENER,historySource='Nasdaq screener · bundled dated fallback',historyRetrievedAt=bundledUniverse.generatedAt,chartMeta:any=null,historySplitAdjusted=false;
+  let history: NonNullable<Snapshot['history']> = [], historyUrl = NASDAQ_SCREENER,historySource='Nasdaq screener · bundled dated fallback',historyRetrievedAt=bundledUniverse.generatedAt,chartMeta:any=null,historySplitAdjusted=false,splitHistory:SplitEventHistory|undefined;
   try {
     const result = await historicalMarketData(symbol, now); historyUrl = result.url;historySource=result.source;historyRetrievedAt=result.retrievedAt;chartMeta=(result as any).meta??null;
     historySplitAdjusted=result.source.includes('Yahoo Finance chart API')&&result.splits!==null;
+    if(historySplitAdjusted)splitHistory={splits:result.splits,coverageStart:result.splitReviewCoverageStart??result.history[0]?.date??'',coverageEnd:result.history.at(-1)?.date??'',evidence:{source:result.source,url:result.url,periodEnd:result.history.at(-1)?.date??now.slice(0,10),availableAt:result.availableAt,retrievedAt:result.retrievedAt,confidence:'medium',rightsStatus:'unknown'}};
     history = result.history.map((row) => ({ date: row.date, close: row.close!, open: row.open ?? undefined, high: row.high ?? undefined, low: row.low ?? undefined, volume: row.volume ?? undefined }));
   } catch (error) { issues.push(`تعذّر تحميل تاريخ Nasdaq: ${error instanceof Error ? error.message : 'خطأ غير معروف'}`) }
 
@@ -1177,7 +1178,14 @@ export async function companySnapshot(company: Company, options: { includeOpport
   // Preserve the root CIK and facts envelope for issuer-identity validation;
   // the legacy fundamental parsers above intentionally consume `facts` only.
   if (options.includeOpportunityResearch) await attachOpportunityEarnings(snapshot, factsResult.value, undefined, await benchmarkPromise, historySplitAdjusted, filingsResult, true,form8KItemIndex,financialSourceIndex);
-  return translateSnapshotContent(applyFinancingRisk(enrichFinancials(snapshot,facts,factsUrl)));
+  const enriched=applyFinancingRisk(enrichFinancials(snapshot,facts,factsUrl));
+  // The profile gets the same aligned SEC model facts as the scan. Its clock
+  // moves to the history fetch so that split evidence is not future data.
+  if (options.includeOpportunityResearch&&factsResult.value) {
+    if (splitHistory) enriched.asOf = scanEvidenceAsOf(enriched.asOf, splitHistory.evidence.retrievedAt);
+    Object.assign(enriched, applySecModelResearch(enriched, factsResult.value, splitHistory));
+  }
+  return translateSnapshotContent(enriched);
 }
 
 export function parseNews(xml:string,asOf:string,defaultSource='Yahoo Finance RSS') {

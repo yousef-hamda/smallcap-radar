@@ -5,7 +5,7 @@ import {abandonQuoteRefresh,directoryRatingId,finishedQuotesTooStale,refreshStal
 import { currentHash, db, ensureSchema, insertSnapshot, log } from './storage';
 import { companySnapshot, consumeProviderIssues, enrichSnapshotsWithSecOpportunity, historicalMarketData, HistoricalSessionsUnavailableError, quickSymbols, universe,yahooBulkQuotes } from './providers';
 import { fetchBulkFundamentals, fetchCompanyFactsFallback, needsCompanyFacts, preliminarySnapshot, type BulkFundamentals } from './bulk';
-import { opportunityHistoryMetrics, completedSessionQuote, reviewShareSplits, shareReviewHistoryDays } from './research';
+import { opportunityHistoryMetrics, completedSessionQuote, reviewShareSplits, scanEvidenceAsOf, shareReviewHistoryDays } from './research';
 import { applyFinancingRisk } from './financing-risk';
 import {secBulkEnabled,secBulkPresent} from './sec-bulk-client';
 import {decodeHistoryCache,encodeHistoryCache,incrementalHistoryDays,mergeRecentHistory} from './history-cache';
@@ -35,6 +35,7 @@ const SEC_WAVE_BUDGET_MS = 20_000;
 // below SEC's 10 requests/sec fair-access ceiling. Use its full bounded batch
 // concurrently rather than waiting through two groups of four issuer lookups.
 const OPPORTUNITY_PROVIDER_CONCURRENCY = 8;
+
 export const SCAN_SOURCE_VERSION = 'Bulk Quotes/SEC Frames + Opportunity SEC v14';
 const UNIVERSE_PAGE=100;
 const universePageSize=(run:any)=>run.universe==='paged-v2'?UNIVERSE_PAGE:1000;
@@ -473,8 +474,11 @@ export async function processScanBatch(runId: string) {
         const metrics = opportunityHistoryMetrics(history, now);
         // The historical observations were retrieved after the bulk row was
         // created; advance the snapshot timestamp so provenance/freshness do
-        // not incorrectly label these newer facts as future data.
-        snapshot.asOf = now;
+        // not incorrectly label these newer facts as future data. A history
+        // fetched during this stage is newer than the stage clock; an earlier
+        // asOf made the split review reject its own evidence as future data, so
+        // dilution was almost never observed.
+        snapshot.asOf = scanEvidenceAsOf(now, historical.retrievedAt);
         const last = history.at(-1);
         const historyEvidence={source:historical.source,url:historical.url,retrievedAt:historical.retrievedAt,availableAt:historical.availableAt,periodEnd:last?.date??now.slice(0,10),...(historical.meta?.currency?{currency:String(historical.meta.currency)}:{}),confidence:'medium' as const,rightsStatus:'unknown' as const};
         const splitAdjustedHistory=historyEvidence.source.startsWith('Yahoo Finance chart API · split-adjusted daily history');
