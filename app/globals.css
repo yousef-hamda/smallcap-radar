@@ -224,3 +224,7 @@ button,input{font:inherit}button,a{-webkit-tap-highlight-color:transparent}butto
 .scoreboard-dialog .settings-scroll{scrollbar-width:thin;scrollbar-color:var(--line) transparent;padding-inline-end:--spacing(1)}
 .ladder-median{display:none}
 @media(max-width:600px){.ladder th:nth-child(4),.ladder td:nth-child(4){display:none}.ladder-median{display:block;color:var(--muted);font-size:12px;white-space:nowrap}.ladder td:nth-child(2){width:30%}.ladder th:nth-child(3),.ladder td:nth-child(3){padding-inline-start:--spacing(2)}.ladder tbody th{font-size:13px}}
+/* A factor outside the score is listed, never scored as zero. */
+.opportunity-detail-factors article.excluded{border-style:dashed}.opportunity-detail-factors article.excluded>strong{color:var(--muted);font-weight:500}
+.opportunity-detail-factors .factor-missing{display:grid;gap:--spacing(1);color:var(--yellow);font-size:12px}.opportunity-detail-factors .factor-missing ul{margin:0;padding-inline-start:--spacing(4);display:grid;gap:2px;line-height:1.6}.opportunity-detail-factors .factor-missing li span{color:var(--muted)}
+.detail-strategy .rating-note{color:var(--foreground);margin-bottom:--spacing(2)}
