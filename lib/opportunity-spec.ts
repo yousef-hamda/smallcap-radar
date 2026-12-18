@@ -4,7 +4,7 @@ import {ratingStatusForCoverage} from './rating-status';
 /** Single shared contract for the unified opportunity category. */
 export const OPPORTUNITY_SPEC = {
   id: 'UNIFIED_OPPORTUNITY',
-  version: '2.0.0-sector-models',
+  version: '2.1.0-sector-models',
   defaultHorizonMonths: 6,
   inventoryPolicy:'complete-official-files-plus-unconfirmed-tracked-listings',
   supportedExchanges:['Nasdaq','NYSE','NYSE American','NYSE Arca','Cboe BZX','IEX','Texas Stock Exchange'],
@@ -22,6 +22,23 @@ export const OPPORTUNITY_SPEC = {
   // coverage; below the published minimum there is no score at all.
   missingComponentPolicy: 'excluded-and-counted-against-coverage' as const,
   peerGradeShare: 0.5,
+  // Peer percentiles are shrunk toward the middle with weight n/(n+k): a rank
+  // among few distinct issuers is weak evidence. Groups need 10 issuers.
+  peerShrinkIssuers: 10,
+  minimumIndustryIssuers: 10,
+  // Unusual years: net, FCF and gross margin, cash conversion, revenue growth
+  // and the operating-margin change use the lower of the current window and the
+  // median of the current window with up to three earlier fiscal years of the
+  // same concepts. A windfall cannot carry top grades; a collapse counts fully.
+  unusualYearRule: 'min(current, median(current, up to 3 earlier fiscal years))' as const,
+  // Less than a year of cash at the current burn caps downside risk at 10 × years.
+  runwayDownsideCapYears: 1,
+  // Digital assets at or above this share of total assets: no company model
+  // fits, so the listing has no score (status insufficient, reason shown).
+  assetHoldingShare: 0.5,
+  // Partnership common units named as such by the official directory are
+  // common equity; SPAC units and blank-check issuers remain not rated.
+  partnershipCommonUnitsRated: true,
   tieBreak: 'symbol-ascending' as const,
   requiredRankedFactors: [
     'valuation',

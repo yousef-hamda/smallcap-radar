@@ -283,3 +283,10 @@ test('partnership common units are rated as company equity; SPAC units stay unra
   assert.equal(evaluateOpportunity({...lp,provenance:{...lp.provenance,securityType:directory(tag)}}).ratingStatus,'not-rated',tag);
  const blank={...lp,provenance:{...lp.provenance,industryModel:{...lp.provenance.industryModel,tag:'SIC 6770: Blank Checks'}}};assert.equal(evaluateOpportunity(blank).ratingStatus,'not-rated');
 });
+
+test('the published spec records the constants the code applies, and they change the rubric hash',async()=>{
+ const {OPPORTUNITY_SPEC}=await import('../../.test-build/opportunity-spec.mjs');
+ const {ASSET_HOLDING_SHARE}=await import('../../.test-build/opportunity-metrics.mjs');
+ assert.equal(OPPORTUNITY_SPEC.peerShrinkIssuers,PEER_SHRINK_ISSUERS);assert.equal(OPPORTUNITY_SPEC.minimumIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS);assert.equal(OPPORTUNITY_SPEC.assetHoldingShare,ASSET_HOLDING_SHARE);
+ assert.equal(OPPORTUNITY_SPEC.version,'2.1.0-sector-models');
+});
