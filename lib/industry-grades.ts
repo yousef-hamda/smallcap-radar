@@ -1,4 +1,5 @@
 import type {MetricId,PeerFamily} from './sector-models';
+import type {Snapshot} from './engine';
 
 /** Industry percentiles. One pass over a run turns every company into a small
  * observation; the observations of one SIC-2 group become sorted value lists;
@@ -113,4 +114,25 @@ export function industryGrade(context:IndustryContext|undefined,family:PeerFamil
  // A rank among few peers is weak evidence, so it is pulled toward the middle
  // in proportion to the group size: weight n/(n+PEER_SHRINK_ISSUERS).
  return {grade:5+(raw-5)*item.count/(item.count+PEER_SHRINK_ISSUERS),count:item.count,level:item.level};
+}
+
+/** The latest row clock of a run. Each row's evidence is no later than its own
+ * clock, so nothing any row holds is after this time. */
+/** Shared by storage (scan list and early list) and the replay script. */
+export function runEvaluationCutoff(asOfValues:readonly unknown[],fallback:string):string{
+ const times=asOfValues.map(value=>typeof value==='string'?Date.parse(value):NaN);
+ if(times.some(time=>!Number.isFinite(time)))throw Error('A run row has no valid asOf; the run cutoff cannot be set');
+ if(!times.length)return fallback;
+ // The latest row's own text, so rows already at the cutoff are unchanged;
+ // equal instants written differently resolve to the first in sort order.
+ const latest=Math.max(...times);
+ return (asOfValues as string[]).filter((_,index)=>times[index]===latest).sort()[0];
+}
+/** Every row of a run is rated at the run's one cutoff, so all of them see the
+ * same peers. Moving the clock forward only makes age limits stricter; the
+ * row's own acquisition time is kept beside it. */
+export function atRunCutoff(snapshot:Snapshot,cutoff:string):Snapshot{
+ if(!cutoff||snapshot.asOf===cutoff)return snapshot;
+ if(!(Date.parse(snapshot.asOf)<=Date.parse(cutoff)))throw Error(`Row ${snapshot.symbol} is newer than its run cutoff`);
+ return {...snapshot,acquiredAt:snapshot.acquiredAt??snapshot.asOf,asOf:cutoff};
 }

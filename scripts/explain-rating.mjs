@@ -8,6 +8,8 @@
  *            saved before the sector models carry no aligned facts; this adds them.
  * --as-of    diagnostic clock: evaluates at this time and treats later retrieval
  *            stamps as that time. Filings made after it stay invisible.
+ * --own-clock rate each row at its own asOf instead of the run cutoff (the latest
+ *            row clock), which storage uses for every row of a run.
  * --compare  rows that also carry their saved `evaluation` print old against new:
  *            both distributions, the new top 50 and the biggest moves.
  * Run `npm run test:engine` once first; it builds .test-build. Nothing is written. */
@@ -17,7 +19,7 @@ import {evaluateOpportunityDossier,opportunityDossierFromSnapshot} from '../.tes
 import {alignSnapshotFinancials} from '../.test-build/financial-integrity.mjs';
 import {applyFinancingRisk} from '../.test-build/financing-risk.mjs';
 import {industryObservation} from '../.test-build/opportunity-metrics.mjs';
-import {buildIndustryContext,buildIndustryDistributions,industryKeys} from '../.test-build/industry-grades.mjs';
+import {atRunCutoff,buildIndustryContext,buildIndustryDistributions,industryKeys,runEvaluationCutoff} from '../.test-build/industry-grades.mjs';
 import {applySecModelResearch} from '../.test-build/sec-opportunity.mjs';
 import {RATING_COMPONENT_LABELS} from '../.test-build/opportunity-proxies.mjs';
 import {displayScore} from '../.test-build/rating-status.mjs';
@@ -32,15 +34,19 @@ const clampRetrieval=value=>{
  else if(value&&typeof value==='object')for(const [key,item] of Object.entries(value)){if((key==='retrievedAt'||key==='inputRetrievedAt')&&typeof item==='string'&&Date.parse(item)>Date.parse(asOf))value[key]=asOf;else clampRetrieval(item);}
 };
 const previous=rows.map(row=>row.snapshot?row.evaluation:undefined);
-const snapshots=rows.map(row=>row.snapshot??row).map(raw=>{
+const acquired=rows.map(row=>row.snapshot??row).map(raw=>{
  let snapshot=structuredClone(raw);
  if(asOf){snapshot.asOf=asOf;clampRetrieval(snapshot);}
  if(factsDir&&snapshot.cik){
   const id=String(snapshot.cik).padStart(10,'0'),found=[`CIK${id}.json`,`${id}.json`].map(name=>path.join(factsDir,name)).find(name=>fs.existsSync(name));
   if(found)snapshot=applySecModelResearch(snapshot,JSON.parse(fs.readFileSync(found,'utf8')));
  }
- return applyFinancingRisk(alignSnapshotFinancials(snapshot));
+ return snapshot;
 });
+// Like storage: every row is rated at one run cutoff, the latest row clock
+// (or --as-of), unless --own-clock keeps each row's acquisition time.
+const runCutoff=args.includes('--own-clock')?'':asOf??runEvaluationCutoff(acquired.map(snapshot=>snapshot.asOf),new Date().toISOString());
+const snapshots=acquired.map(snapshot=>applyFinancingRisk(alignSnapshotFinancials(atRunCutoff(snapshot,runCutoff))));
 // The same two passes storage runs: distributions first, then grading.
 const observations=snapshots.map(industryObservation),distributions=new Map(buildIndustryDistributions(observations.filter(Boolean)).map(item=>[item.key,item]));
 const results=snapshots.map((snapshot,index)=>{

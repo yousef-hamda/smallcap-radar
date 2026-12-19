@@ -309,7 +309,7 @@ test('the rating-code fingerprint is pinned to RUBRIC_CODE_VERSION',async()=>{
  const curves=Object.entries(CURVES).map(([id,curve])=>[id,[-1e9,-1,-.1,0,.01,.05,.1,.2,.5,1,2,5,20,1e9].map(x=>gradeOnCurve(curve,x))]);
  const metrics=[operating.strong(),operating.weak(),company({cap:500,current:{revenue:100,netIncome:-10,operatingCashFlow:30,cash:100,assets:300,equity:200}})].map(row=>{const read=readCompanyMetrics(row);return [read.model,read.kind,Object.keys(RATING_MODELS).length,...['sales-multiple','fcf-yield','cash-debt','fcf-margin','runway','profit-margin','cash-conversion','gross-margin','growth','price-sales','book-yield'].map(id=>{const item=read.read(id);return [item.value,item.grade??null,item.reason??null];})];});
  const text=JSON.stringify([kinds,curves,metrics]);let hash=2166136261;for(const character of text){hash^=character.charCodeAt(0);hash=Math.imul(hash,16777619);}
- assert.deepEqual([RUBRIC_CODE_VERSION,(hash>>>0).toString(16)],[3,'9b8fbfc0']);
+ assert.deepEqual([RUBRIC_CODE_VERSION,(hash>>>0).toString(16)],[4,'9b8fbfc0']);
 });
 
 test('scan path: an ordinary operating company with SEC facts and a submissions SIC is rated, not insufficient',async()=>{
@@ -360,4 +360,15 @@ test('a source-conflicted ratio stays out of the peer distribution',()=>{
  assert.equal(conflicted.metrics['gross-margin'],undefined);assert.equal(conflicted.metrics['profit-margin'],undefined);
  assert.ok(conflicted.metrics['cash-debt']!==undefined,'ratios the conflict does not touch remain');
  assert.deepEqual(industryObservation({...operating.strong(),sourceConflicts:['free-form disagreement']}).metrics,{},'an unlocated conflict withholds every ratio');
+});
+
+test('one run cutoff: the latest row clock, applied forward only, with the acquisition time kept',async()=>{
+ const {runEvaluationCutoff,atRunCutoff}=await import('../../.test-build/industry-grades.mjs');
+ assert.equal(runEvaluationCutoff(['2026-10-01T00:00:00Z','2026-10-01T05:00:00.000Z','2026-09-30T00:00:00Z'],'x'),'2026-10-01T05:00:00.000Z');
+ assert.equal(runEvaluationCutoff([],'fallback'),'fallback');
+ assert.throws(()=>runEvaluationCutoff(['2026-10-01T00:00:00Z','not a date'],'x'),'a row without a clock blocks the cutoff');
+ const row={symbol:'A',asOf:'2026-10-01T00:00:00Z'},moved=atRunCutoff(row,'2026-10-01T05:00:00.000Z');
+ assert.deepEqual([moved.asOf,moved.acquiredAt],['2026-10-01T05:00:00.000Z','2026-10-01T00:00:00Z']);
+ assert.equal(atRunCutoff(moved,'2026-10-01T05:00:00.000Z'),moved,'a row at the cutoff is unchanged');
+ assert.throws(()=>atRunCutoff(row,'2026-09-30T00:00:00Z'),'a row newer than the cutoff is never moved back');
 });

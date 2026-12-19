@@ -34,6 +34,12 @@ export const OPPORTUNITY_SPEC = {
   unusualYearRule: 'min(current, median(current, up to 3 earlier fiscal years))' as const,
   // Less than a year of cash at the current burn caps downside risk at 10 × years.
   runwayDownsideCapYears: 1,
+  // Every row of a run (scan list and early list alike) is rated at one cutoff:
+  // the latest row clock of the run, saved on its evaluation job and written
+  // into each row's asOf (its own acquisition time kept as acquiredAt). Peers
+  // count only with evidence available at that cutoff. A live company profile
+  // is rated at its own clock and has no industry position.
+  evaluationCutoff: 'latest-row-clock-of-run' as const,
   // Digital assets at or above this share of total assets: no company model
   // fits, so the listing has no score (status insufficient, reason shown).
   assetHoldingShare: 0.5,
@@ -75,8 +81,9 @@ export const NOT_RATED_SECURITY_TYPES:ReadonlySet<string>=new Set(['warrant','ri
  * can move a saved grade; it is part of the rubric hash, so a code-only
  * deploy re-evaluates every saved rating instead of keeping stale ones.
  * 3: SIC 6794 rated as operating; point-in-time peer distributions; conflicted
- * ratios out of peer groups; no free cash flow without capex. */
-export const RUBRIC_CODE_VERSION = 3;
+ * ratios out of peer groups; no free cash flow without capex.
+ * 4: one evaluation cutoff per run. */
+export const RUBRIC_CODE_VERSION = 4;
 
 let specHash='';
 /** Identity of the whole rubric: weights, model tables, grading curves, the

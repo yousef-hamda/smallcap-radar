@@ -1471,7 +1471,10 @@ test('missing archive inputs terminate evaluation repair instead of pinning the 
  await db().batch(await archivedWriteStatements(row.id,row.payload,row.evaluation,undefined,true));
  assert.equal(Number((await db().prepare('SELECT revision FROM opportunity_rating_versions WHERE run_id=?').bind(id).first()).revision),version,'archive compaction preserves the semantic rating revision');
  await db().prepare('DELETE FROM snapshot_archives WHERE id=?').bind(row.id).run();await db().prepare("UPDATE fundamental_snapshots SET evaluation='{}' WHERE id=?").bind(row.id).run();
- const failed=await advanceRunEvaluationsBatch(id,80);assert.equal(failed.failed,true);assert.equal(failed.phase,'failed');
+ // Changed (run cutoff): the first slice now only reads the row clocks for the
+ // run cutoff; the archive is opened, and found missing, in the next slice.
+ let failed=await advanceRunEvaluationsBatch(id,80);assert.equal(failed.phase,'peers');
+ failed=await advanceRunEvaluationsBatch(id,80);assert.equal(failed.failed,true);assert.equal(failed.phase,'failed');
  const job=await db().prepare('SELECT error,phase FROM opportunity_evaluation_jobs WHERE run_id=?').bind(id).first();assert.equal(job.phase,'failed');assert.equal(job.error,'Source snapshot or archive is malformed or unavailable');
  await assert.rejects(readState({runId:id}),error=>error.status===503&&error.code==='evaluation_failed');
  assert.equal((await advanceRunEvaluationsBatch(id,80)).failed,true,'a terminal input error is stable and is not retried on every tick');
@@ -1492,11 +1495,19 @@ test('staged industry distributions match the in-memory grading and saved rating
     modelFacts:{version:'sec-model-facts-v1',cik,unit:'USD',basis:'annual',start:'2025-07-01',end:'2026-06-30',priorEnd:'2025-06-30',availableAt:'2026-08-01T23:59:59Z',retrievedAt:'2026-08-02T00:00:00Z',current:{revenue:100,grossProfit:60,netIncome:100*margin,operatingIncome:120*margin,operatingCashFlow:110*margin,capex:2,assets:300,equity:200,cash:50,liabilities:100},prior:{revenue:90,netIncome:80*margin},tags:{},annualNetIncome:[],conflicts:[]}}};};
  const snapshots=Array.from({length:12},(_,index)=>make(`IND-${String(index).padStart(2,'0')}`,800+index,(index-2)/40));
  snapshots.push({...make('IND-00B',800,-.05)});
+ // One shared run cutoff: IND-00 was acquired two hours before the last row,
+ // and a carried-forward peer holds filings published after the cutoff.
+ snapshots[0].asOf='2026-09-30T22:00:00.000Z';
+ const late=make('IND-LATE',900,.5);late.opportunityResearch.modelFacts={...late.opportunityResearch.modelFacts,availableAt:'2026-10-01T05:00:00Z',retrievedAt:'2026-10-01T05:00:00Z'};snapshots.push(late);
  for(const snapshot of snapshots)await insertSnapshot(id,snapshot).run();await finishEvaluation(id,80);
+ assert.equal((await db().prepare('SELECT cutoff FROM opportunity_evaluation_jobs WHERE run_id=?').bind(id).first()).cutoff,now,'the run cutoff is the latest row clock, saved on the job');
  const persisted=(await db().prepare('SELECT payload,evaluation FROM fundamental_snapshots WHERE run_id=? ORDER BY symbol').bind(id).all()).results.map(row=>({snapshot:JSON.parse(row.payload),saved:JSON.parse(row.evaluation).opportunity}));
+ assert.ok(persisted.every(item=>item.snapshot.asOf===now&&item.saved.asOf===now),'every row is rated at the run cutoff');
+ assert.equal(persisted.find(item=>item.snapshot.symbol==='IND-00').snapshot.acquiredAt,'2026-09-30T22:00:00.000Z','the row keeps its own acquisition time');
+ assert.equal(persisted.find(item=>item.snapshot.symbol==='IND-LATE').snapshot.industryContext,undefined,'evidence after the cutoff gives the late row no position');
  const plain=persisted.map(item=>{const copy=structuredClone(item.snapshot);delete copy.industryContext;return copy;});
  const observations=plain.map(industryObservation).filter(Boolean),distributions=buildIndustryDistributions(observations);
- assert.equal(distributions.find(item=>item.key==='operating:4:2834').issuers,12,'two listings of one issuer vote once');
+ assert.equal(distributions.find(item=>item.key==='operating:4:2834').issuers,12,'two listings of one issuer vote once, and the peer with evidence after the cutoff does not vote');
  for(const [index,item] of persisted.entries()){
   const expected=buildIndustryContext(industryObservation(plain[index]),distributions);
   assert.deepEqual(item.snapshot.industryContext,expected,`${item.snapshot.symbol}: staged and in-memory positions agree`);
