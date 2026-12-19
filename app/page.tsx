@@ -32,6 +32,8 @@ type RatedRow={s:Snapshot;e:OpportunityEvaluation;rank:number|null};
 type CardQuote={price?:number;dailyChange?:number;provenance?:Snapshot['provenance']};
 const names:Record<View,string>={opportunity:'الفرص الاستثمارية',favorites:'المفضلة',portfolio:'محفظتي'};
 const request=apiJson;
+/** Status reads in a row that must fail before the page reports a problem. */
+const STATUS_FAILURES_SHOWN=3;
 const post=(data:unknown)=>({method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});
 export function mergeRecentQuote(base:Snapshot,alternative:Snapshot):Snapshot {
  const result={...base,provenance:{...base.provenance}};
@@ -103,19 +105,22 @@ export default function RadarApp(){
  useEffect(()=>{lastView.current={view,search};cursor.current=0;queueMicrotask(()=>{setLoading(true);setRatedRows([]);void refresh()});return()=>listRequest.current?.abort()},[view,search,opportunityState,listMode,refresh]);
  useEffect(()=>{
   if(!progress.active)return;
-  let pending=false;const controller=new AbortController();
+  // One failed status read during a long scan tick is routine; the next one
+  // a few seconds later usually succeeds, so only a run of failures is shown.
+  let pending=false,failures=0;const controller=new AbortController();
   const timer=window.setInterval(async()=>{
    if(pending||document.hidden)return;pending=true;
    try{
     const payload=await request<{run:ScanRun|null;pausedForCapacity:boolean}>('/api/radar?status=1',{signal:controller.signal});
     if(controller.signal.aborted)return;
+    failures=0;
     setData(old=>old?{...old,run:payload.run,pausedForCapacity:payload.pausedForCapacity}:old);
     if(payload.run&&!payload.pausedForCapacity&&scanProgress(payload.run).active&&Date.now()-Date.parse(payload.run.updated_at)>15_000&&Date.now()>Number(payload.run.lease_until||0)&&Date.now()-lastResume.current>15_000){
      lastResume.current=Date.now();void request('/api/background-scan/resume',post({runId:payload.run.id})).catch(()=>{});
     }
     const next=scanProgress(payload.run);
     if(!next.active){setNotice(next.phase);await refresh();}
-   }catch(e){if(!controller.signal.aborted)setError(e instanceof Error?e.message:'تعذّر تحديث حالة الفحص');}
+   }catch(e){if(!controller.signal.aborted&&++failures>=STATUS_FAILURES_SHOWN)setError(e instanceof Error?e.message:'تعذّر تحديث حالة الفحص');}
    finally{pending=false;}
   },data?.pausedForCapacity?15_000:2500);
   return()=>{window.clearInterval(timer);controller.abort();};
