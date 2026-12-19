@@ -165,7 +165,8 @@ export function opportunityHistoryMetrics(rows:{date:string;close:number;low?:nu
 
 /** The snapshot clock after a history fetch: the later of the stage clock and
  * the fetch time, so evidence retrieved in this stage is never "from the future". */
-export function scanEvidenceAsOf(now: string, retrievedAt: string | undefined): string {
-  const fetched = retrievedAt ? Date.parse(retrievedAt) : Number.NaN;
+export function scanEvidenceAsOf(now: string, retrievedAt: string | undefined, clock = Date.now()): string {
+  // Never past the real clock: a skewed or corrupt cached time cannot move the cutoff into the future.
+  const fetched = retrievedAt ? Math.min(Date.parse(retrievedAt), clock) : Number.NaN;
   return Number.isFinite(fetched) && fetched > Date.parse(now) ? new Date(fetched).toISOString() : now;
 }

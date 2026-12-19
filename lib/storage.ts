@@ -10,7 +10,7 @@ import {evaluateOpportunityDossier,opportunityDossierFromSnapshot} from './oppor
 import {OPPORTUNITY_SPEC,opportunitySpecHash} from './opportunity-spec';
 import {secUserAgentCacheVersion} from './sec-user-agent';
 import {industryObservation} from './opportunity-metrics';
-import {buildIndustryContext,buildIndustryDistributions,industryKeys,industryPartition,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS,type IndustryDistribution,type IndustryObservation} from './industry-grades';
+import {atRunCutoff,runEvaluationCutoff,buildIndustryContext,buildIndustryDistributions,industryKeys,industryPartition,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS,type IndustryDistribution,type IndustryObservation} from './industry-grades';
 import {alignSnapshotFinancials,commonEquityListing} from './financial-integrity';
 /** Exactly what the evaluation reads, so pass 1 and grading see the same ratios. */
 const ratingInput=(snapshot:Snapshot)=>applyFinancingRisk(alignSnapshotFinancials(snapshot));
@@ -34,6 +34,7 @@ const runResearchConflictCache=new Map<string,{revision:number;count:number}>();
 const STATE_CACHE_TTL=5_000;
 const STATE_CACHE_LIMIT=64;
 const STATE_CACHE_BYTES=4*1024*1024;
+const distributionCache=new Map<string,IndustryDistribution>(),DISTRIBUTION_CACHE_LIMIT=256;
 function evaluateSnapshotOpportunity(snapshot:Snapshot){return evaluateOpportunityDossier(snapshot,opportunityDossierFromSnapshot(snapshot));}
 export function invalidateStateCache(){stateCache.clear();runSummaryCache.clear();runCoverageCache.clear();runResearchConflictCache.clear();}
 
@@ -145,6 +146,7 @@ export async function ensureSchema(){
  await ensureColumn(d,'opportunity_rank_projection_versions','cursor_rank_position','cursor_rank_position INTEGER NOT NULL DEFAULT 0');
  await ensureColumn(d,'opportunity_rank_projection_versions','complete','complete INTEGER NOT NULL DEFAULT 0');
  await ensureColumn(d,'opportunity_evaluation_jobs','error','error TEXT');
+ await ensureColumn(d,'opportunity_evaluation_jobs','cutoff',"cutoff TEXT NOT NULL DEFAULT ''");
  await d.prepare("CREATE INDEX IF NOT EXISTS opportunity_research_fit_idx ON opportunity_rankings(run_id,research_fit,research_fit_financing_pass DESC,rank_position)").run();
  await d.prepare("CREATE INDEX IF NOT EXISTS opportunity_rank_tier_idx ON opportunity_rankings(run_id,rating_tier,rank_position)").run();
  await ensureColumn(d,'push_subscriptions','owner',"owner TEXT NOT NULL DEFAULT ''");
@@ -529,30 +531,38 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
  let release=await currentEvaluationRelease(runId);
  if(release&&release.rubric_hash===rubric&&Number(release.revision)===Number(release.current_revision))return {runId,done:true,busy:false,phase:'published',cursor:''};
  const inputRevision=Number((await d.prepare('SELECT revision FROM opportunity_rating_versions WHERE run_id=?').bind(runId).first() as any)?.revision??0);
- const lease=await d.prepare("INSERT INTO opportunity_evaluation_jobs(run_id,generation,input_revision,expected_revision,rubric_hash,phase,cursor,owner,lease_until,batch_token) VALUES(?,?,?,?,?,'peers','',?,?,'') ON CONFLICT(run_id) DO UPDATE SET owner=excluded.owner,lease_until=excluded.lease_until WHERE opportunity_evaluation_jobs.lease_until<? RETURNING owner").bind(runId,crypto.randomUUID(),inputRevision,inputRevision,rubric,owner,now+180_000,now).first() as any;
+ const lease=await d.prepare("INSERT INTO opportunity_evaluation_jobs(run_id,generation,input_revision,expected_revision,rubric_hash,phase,cursor,owner,lease_until,batch_token) VALUES(?,?,?,?,?,'cutoff','',?,?,'') ON CONFLICT(run_id) DO UPDATE SET owner=excluded.owner,lease_until=excluded.lease_until WHERE opportunity_evaluation_jobs.lease_until<? RETURNING owner").bind(runId,crypto.randomUUID(),inputRevision,inputRevision,rubric,owner,now+180_000,now).first() as any;
  if(lease?.owner!==owner){const progress=await d.prepare('SELECT phase,cursor FROM opportunity_evaluation_jobs WHERE run_id=?').bind(runId).first() as any;return {runId,done:false,busy:true,phase:progress?.phase??'pending',cursor:progress?.cursor??''};}
  try{
-  let job=await d.prepare('SELECT generation,input_revision,expected_revision,rubric_hash,phase,cursor,owner FROM opportunity_evaluation_jobs WHERE run_id=? AND owner=?').bind(runId,owner).first() as any;
+  let job=await d.prepare('SELECT generation,input_revision,expected_revision,rubric_hash,phase,cursor,owner,cutoff FROM opportunity_evaluation_jobs WHERE run_id=? AND owner=?').bind(runId,owner).first() as any;
   const actualRevision=Number((await d.prepare('SELECT revision FROM opportunity_rating_versions WHERE run_id=?').bind(runId).first() as any)?.revision??0);
   if(job.phase==='failed'&&job.rubric_hash===rubric&&Number(job.expected_revision)===actualRevision)return {runId,done:false,busy:false,failed:true,phase:'failed',cursor:String(job.cursor??'')};
   if(job.rubric_hash!==rubric||Number(job.expected_revision)!==actualRevision){
    const generation=crypto.randomUUID();
-   await d.prepare("UPDATE opportunity_evaluation_jobs SET generation=?,input_revision=?,expected_revision=?,rubric_hash=?,phase='peers',cursor='',batch_token='' WHERE run_id=? AND owner=?").bind(generation,actualRevision,actualRevision,rubric,runId,owner).run();
+   await d.prepare("UPDATE opportunity_evaluation_jobs SET generation=?,input_revision=?,expected_revision=?,rubric_hash=?,phase='cutoff',cursor='',cutoff='',batch_token='' WHERE run_id=? AND owner=?").bind(generation,actualRevision,actualRevision,rubric,runId,owner).run();
    // Issuer observations of an abandoned generation are never read again. The
    // distributions stay until the next publish: the list still shown was graded on them.
    await d.prepare('DELETE FROM opportunity_industry_issuers WHERE run_id=? AND generation<>?').bind(runId,generation).run();
-   job={...job,generation,input_revision:actualRevision,expected_revision:actualRevision,rubric_hash:rubric,phase:'peers',cursor:''};
+   job={...job,generation,input_revision:actualRevision,expected_revision:actualRevision,rubric_hash:rubric,phase:'cutoff',cursor:'',cutoff:''};
   }
-  const generation=String(job.generation),phase=String(job.phase),cursor=String(job.cursor??''),expected=Number(job.expected_revision),batchToken=crypto.randomUUID();
+  const generation=String(job.generation),phase=String(job.phase),cursor=String(job.cursor??''),expected=Number(job.expected_revision),batchToken=crypto.randomUUID(),cutoff=String(job.cutoff??'');
+  // Every phase after the first grades at the saved run cutoff; none may run without it.
+  if(phase!=='cutoff'&&phase!=='complete'&&!cutoff)throw Error('The run evaluation cutoff is missing');
   const gate=d.prepare('UPDATE opportunity_evaluation_jobs SET batch_token=? WHERE run_id=? AND generation=? AND owner=? AND phase=? AND cursor=? AND expected_revision=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?').bind(batchToken,runId,generation,owner,phase,cursor,expected,runId,expected);
   const checkpoint=(nextPhase:string,nextCursor:string,nextExpected=expected)=>d.prepare('UPDATE opportunity_evaluation_jobs SET phase=?,cursor=?,expected_revision=?,batch_token=\'\' WHERE run_id=? AND generation=? AND owner=? AND phase=? AND cursor=? AND expected_revision=? AND batch_token=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?').bind(nextPhase,nextCursor,nextExpected,runId,generation,owner,phase,cursor,expected,batchToken,runId,nextExpected);
   const gated= (sql:string,bindings:any[])=>d.prepare(sql).bind(...bindings,runId,generation,owner,batchToken);
-  if(phase==='peers'){
+  if(phase==='cutoff'){
+   // One clock for the whole run, taken from its rows once acquisition has
+   // written them (a later row raises the revision and restarts the job).
+   const clocks=((await d.prepare("SELECT json_extract(payload,'$.asOf') AS asOf FROM fundamental_snapshots WHERE run_id=?").bind(runId).all()).results as any[]).map(row=>row.asOf);
+   const value=runEvaluationCutoff(clocks,new Date(now).toISOString());
+   await d.batch([gate,gated("UPDATE opportunity_evaluation_jobs SET cutoff=? WHERE run_id=? AND generation=? AND owner=? AND batch_token=?",[value]),checkpoint('peers','')]);
+  }else if(phase==='peers'){
    const rows=(await d.prepare('SELECT id,symbol,payload,evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol>? ORDER BY symbol COLLATE BINARY ASC LIMIT ?').bind(runId,cursor,Math.min(size,98)).all()).results as any[];
    // Pass 1 of industry grading: each listing's comparable ratios, read the
    // same way the evaluation reads them.
    const observations:IndustryObservation[]=[];
-   for(const raw of rows){const restored=await restoreArchivedRow(raw);const observation=industryObservation(ratingInput(JSON.parse(restored.payload)));if(observation)observations.push(observation);}
+   for(const raw of rows){const restored=await restoreArchivedRow(raw);const observation=industryObservation(ratingInput(atRunCutoff(JSON.parse(restored.payload),cutoff)));if(observation)observations.push(observation);}
    const writes:any[]=[gate];
    for(const observation of observations)writes.push(gated('INSERT OR REPLACE INTO opportunity_peer_candidates(run_id,generation,symbol,cik,payload) SELECT ?,?,?,?,? WHERE EXISTS(SELECT 1 FROM opportunity_evaluation_jobs WHERE run_id=? AND generation=? AND owner=? AND batch_token=?)',[runId,generation,observation.symbol,observation.cik,JSON.stringify(observation)]));
    const done=rows.length<Math.min(size,98),nextCursor=done?'':String(rows.at(-1)?.symbol??cursor),nextPhase=done?'canonical':'peers';
@@ -600,9 +610,17 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
    // D1's 100-statement transaction cap even when every target is archived.
    const evalSize=Math.min(49,size),rows=(await d.prepare('SELECT id,symbol,payload,evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol>? ORDER BY symbol COLLATE BINARY ASC LIMIT ?').bind(runId,cursor,evalSize).all()).results as any[];
    const targets=[];
-   for(const raw of rows){const restored=await restoreArchivedRow(raw);const snapshot=ratingInput(JSON.parse(restored.payload));targets.push({raw,restored,snapshot,own:industryObservation(snapshot)});}
+   for(const raw of rows){const restored=await restoreArchivedRow(raw);const snapshot=ratingInput(atRunCutoff(JSON.parse(restored.payload),cutoff));targets.push({raw,restored,snapshot,own:industryObservation(snapshot)});}
    const keys=[...new Set(targets.flatMap(target=>target.own?industryKeys(target.own):[]))];
-   const distributions=new Map<string,IndustryDistribution>(keys.length?((await d.prepare(`SELECT key,payload FROM opportunity_industry_distributions WHERE run_id=? AND generation=? AND key IN (${keys.map(()=>'?').join(',')})`).bind(runId,generation,...keys).all()).results as any[]).map(row=>[String(row.key),JSON.parse(row.payload)]):[]);
+   // A generation's distributions do not change once written, so parsed ones
+   // are reused across batches; reads stay under the 100-binding limit.
+   const distributions=new Map<string,IndustryDistribution>(),wanted:string[]=[];
+   for(const key of keys){const cached=distributionCache.get(`${runId}\u0000${generation}\u0000${key}`);if(cached)distributions.set(key,cached);else wanted.push(key);}
+   for(let index=0;index<wanted.length;index+=90){const part=wanted.slice(index,index+90);
+    for(const row of (await d.prepare(`SELECT key,payload FROM opportunity_industry_distributions WHERE run_id=? AND generation=? AND key IN (${part.map(()=>'?').join(',')})`).bind(runId,generation,...part).all()).results as any[]){
+     const value=JSON.parse(row.payload) as IndustryDistribution;distributions.set(String(row.key),value);
+     distributionCache.set(`${runId}\u0000${generation}\u0000${row.key}`,value);if(distributionCache.size>DISTRIBUTION_CACHE_LIMIT)distributionCache.delete(distributionCache.keys().next().value!);
+    }}
    const ciks=[...new Set(targets.map(target=>Number(target.snapshot.cik)).filter(cik=>Number.isSafeInteger(cik)&&cik>0))];
    const counts=ciks.length?(await d.prepare(`SELECT cik,listing_count AS count FROM opportunity_issuer_listing_counts WHERE run_id=? AND generation=? AND cik IN (${ciks.map(()=>'?').join(',')})`).bind(runId,generation,...ciks).all()).results as any[]:[];
    const classCounts=new Map(counts.map(row=>[Number(row.cik),Number(row.count)]));

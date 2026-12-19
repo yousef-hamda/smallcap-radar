@@ -72,7 +72,7 @@ export async function pruneOldScans(limit=200){
   d.prepare('DELETE FROM fundamental_snapshots WHERE id IN (SELECT value FROM json_each(?))').bind(list),
  ]:[];
  const done=ids.length<size;
- if(done)writes.push(...['opportunity_rankings','opportunity_rank_versions','opportunity_rank_projection_versions','opportunity_run_aggregates','opportunity_evaluation_jobs','opportunity_rating_versions'].map(table=>d.prepare(`DELETE FROM ${table} WHERE run_id=?`).bind(runId)),
+ if(done)writes.push(...['opportunity_rankings','opportunity_rank_versions','opportunity_rank_projection_versions','opportunity_run_aggregates','opportunity_evaluation_jobs','opportunity_rating_versions','opportunity_industry_distributions','opportunity_industry_issuers'].map(table=>d.prepare(`DELETE FROM ${table} WHERE run_id=?`).bind(runId)),
   d.prepare("UPDATE strategy_runs SET status='pruned' WHERE id=?").bind(runId));
  await d.batch(writes);
  return {prunedRows:ids.length,more:!done||pending.length>1};
@@ -126,13 +126,17 @@ export async function maintainHistoricalStorage(limit=50){
  const diagnosticLimit=Math.min(10,boundedLimit),retentionCutoff=new Date(Date.now()-90*24*60*60_000).toISOString();
  const oldDiagnostics=(await d.prepare('SELECT rowid AS rowId FROM diag WHERE created_at<? ORDER BY created_at,rowid LIMIT ?').bind(retentionCutoff,diagnosticLimit).all()).results as any[];
  if(oldDiagnostics.length)await d.batch(oldDiagnostics.map(row=>d.prepare('DELETE FROM diag WHERE rowid=?').bind(row.rowId)));
- const peerCleanupLimit=Math.min(2000,Math.max(100,boundedLimit*80)),peerCandidates=(await d.prepare("SELECT c.rowid AS rowId FROM opportunity_peer_candidates c WHERE NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=c.run_id AND j.generation=c.generation AND j.phase NOT IN ('complete','failed')) ORDER BY c.rowid LIMIT ?").bind(peerCleanupLimit+1).all()).results as any[],peerObservations=(await d.prepare("SELECT p.rowid AS rowId FROM opportunity_peer_observations p WHERE NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=p.run_id AND j.generation=p.generation AND j.phase NOT IN ('complete','failed')) ORDER BY p.rowid LIMIT ?").bind(peerCleanupLimit+1).all()).results as any[],issuerCounts=(await d.prepare("SELECT c.rowid AS rowId FROM opportunity_issuer_listing_counts c WHERE NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=c.run_id AND j.generation=c.generation AND j.phase NOT IN ('complete','failed')) ORDER BY c.rowid LIMIT ?").bind(peerCleanupLimit+1).all()).results as any[];
- const peerCleanup=[
-  peerCandidates.length?d.prepare("DELETE FROM opportunity_peer_candidates WHERE rowid IN (SELECT c.rowid FROM opportunity_peer_candidates c WHERE NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=c.run_id AND j.generation=c.generation AND j.phase NOT IN ('complete','failed')) ORDER BY c.rowid LIMIT ?)").bind(peerCleanupLimit):null,
-  peerObservations.length?d.prepare("DELETE FROM opportunity_peer_observations WHERE rowid IN (SELECT p.rowid FROM opportunity_peer_observations p WHERE NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=p.run_id AND j.generation=p.generation AND j.phase NOT IN ('complete','failed')) ORDER BY p.rowid LIMIT ?)").bind(peerCleanupLimit):null,
-  issuerCounts.length?d.prepare("DELETE FROM opportunity_issuer_listing_counts WHERE rowid IN (SELECT c.rowid FROM opportunity_issuer_listing_counts c WHERE NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=c.run_id AND j.generation=c.generation AND j.phase NOT IN ('complete','failed')) ORDER BY c.rowid LIMIT ?)").bind(peerCleanupLimit):null,
- ].filter(Boolean);
+ const peerCleanupLimit=Math.min(2000,Math.max(100,boundedLimit*80));
+ // Working rows of a job that ended or was replaced. Saved industry
+ // distributions stay while their job (complete included) is current, since a
+ // published rating replays from them; a failed or replaced job leaves them.
+ const ACTIVE="j.phase NOT IN ('complete','failed')",KEPT="j.phase<>'failed'";
+ const orphanTables=[['opportunity_peer_candidates',ACTIVE],['opportunity_peer_observations',ACTIVE],['opportunity_issuer_listing_counts',ACTIVE],['opportunity_industry_issuers',ACTIVE],['opportunity_industry_distributions',KEPT]] as const;
+ const orphan=(table:string,live:string)=>`SELECT c.rowid FROM ${table} c WHERE NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=c.run_id AND j.generation=c.generation AND ${live}) ORDER BY c.rowid LIMIT ?`;
+ const found:number[]=[];
+ for(const [table,live] of orphanTables)found.push(((await d.prepare(orphan(table,live).replace('SELECT c.rowid','SELECT c.rowid AS rowId')).bind(peerCleanupLimit+1).all()).results as any[]).length);
+ const peerCleanup=orphanTables.filter((_,index)=>found[index]).map(([table,live])=>d.prepare(`DELETE FROM ${table} WHERE rowid IN (${orphan(table,live)})`).bind(peerCleanupLimit));
  if(peerCleanup.length)await d.batch(peerCleanup);
- const peerRowsPruned=Math.min(peerCandidates.length,peerCleanupLimit)+Math.min(peerObservations.length,peerCleanupLimit)+Math.min(issuerCounts.length,peerCleanupLimit);
- return {archived:candidates.length,compacted:summaries.compacted,cleaned,diagnosticsPruned:oldDiagnostics.length,peerRowsPruned,scanRowsPruned:retention.prunedRows,more:retention.more||!cleanupDone||!state.exhausted||summaries.more||oldDiagnostics.length===diagnosticLimit||peerCandidates.length>peerCleanupLimit||peerObservations.length>peerCleanupLimit||issuerCounts.length>peerCleanupLimit};
+ const peerRowsPruned=found.reduce((sum,count)=>sum+Math.min(count,peerCleanupLimit),0);
+ return {archived:candidates.length,compacted:summaries.compacted,cleaned,diagnosticsPruned:oldDiagnostics.length,peerRowsPruned,scanRowsPruned:retention.prunedRows,more:retention.more||!cleanupDone||!state.exhausted||summaries.more||oldDiagnostics.length===diagnosticLimit||found.some(count=>count>peerCleanupLimit)};
 }

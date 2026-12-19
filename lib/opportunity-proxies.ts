@@ -48,7 +48,7 @@ const shown=(value:number)=>Number(value.toPrecision(8));
 function gradeComponent(spec:ComponentSpec,reading:MetricReading,snapshot:Snapshot,metrics:CompanyMetrics,blocked:boolean):Graded {
  const absolute=reading.grade??(reading.value!==null&&spec.curve?gradeOnCurve(spec.curve,reading.value):null);
  const peer=absolute!==null&&spec.peer&&spec.curve&&reading.grade===undefined&&!reading.bounded&&reading.value!==null&&metrics.sic!==null&&metrics.kind!=='shell'&&metrics.kind!=='asset-holding'&&metrics.kind!=='unclassified'
-  ?industryGrade(snapshot.industryContext,metrics.kind,metrics.sic,spec.metric,reading.value,curveDirection(spec.curve)===1):null;
+  ?industryGrade(snapshot.industryContext,metrics.kind,metrics.sic,spec.metric,reading.value,curveDirection(spec.curve)===1,snapshot.asOf):null;
  return {spec,reading,absolute,peer,blocked,grade:blocked||absolute===null?null:peer?(absolute+peer.grade)/2:absolute};
 }
 
@@ -80,7 +80,8 @@ function gradeFactors(original:Snapshot,horizonMonths:number,replayTrace:boolean
   const graded=table.filter(item=>item.factor===factor.id).map(spec=>gradeComponent(spec,applicable?metrics.read(spec.metric):{value:null,sources:[],reason:'issuer-instrument-inapplicable'},snapshot,metrics,conflictAffectsKeys(conflicts,METRIC_DEPENDENCIES[spec.metric])));
   // Less than a year of cash at the current burn caps downside risk however
   // clean the other parts look: 10 × years of cash (six months → at most 5).
-  const runway=factor.id==='downsideRisk'&&applicable?metrics.read('runway'):null;
+  // A runway built on conflicted cash or cash-flow figures caps nothing.
+  const runway=factor.id==='downsideRisk'&&applicable&&!conflictAffectsKeys(conflicts,METRIC_DEPENDENCIES.runway)?metrics.read('runway'):null;
   const cap=runway&&runway.value!==null&&runway.value<1?{grade:hundredths(10*Math.max(0,runway.value)),years:runway.value,sources:runway.sources}:undefined;
   output[factor.id]=factorEvidence(factor.id,graded,conflicts,metrics.model,applicable,cap);
   availability?.push({factorId:factor.id,factorWeight:factor.weight,applicable,components:graded.map(item=>({

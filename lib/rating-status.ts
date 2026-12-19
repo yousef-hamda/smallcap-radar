@@ -34,11 +34,22 @@ export function displayScore(evaluation: RatedEvaluation): number | null {
   return (status === 'rated' || status === 'partial') && Number.isFinite(evaluation.score) ? evaluation.score : null;
 }
 
+/** Status tier; a value outside the contract sorts after every known one. */
+export function ratingTier(status: unknown): number {
+  return typeof status === 'string' && Object.hasOwn(RATING_TIER, status) ? RATING_TIER[status as RatingStatus] : 4;
+}
+
+const units = (value: number) => Math.round(value * 100);
+/** Points of one factor in hundredths; the score is their exact sum. Shared by
+ * the engine and the browser check, so both do the same arithmetic. */
+export function opportunityFactorPoints(score: number, effectiveWeight: number) { return Math.round(units(score) * units(effectiveWeight) / 1000) / 100; }
+export function opportunityPointsTotal(factors: ReadonlyArray<{ points: number }>) { return factors.reduce((sum, factor) => sum + units(factor.points), 0) / 100; }
+
 export function compareRatings(
   a: { symbol: string; evaluation: RatedEvaluation },
   b: { symbol: string; evaluation: RatedEvaluation },
 ) {
-  return RATING_TIER[ratingStatusOf(a.evaluation)] - RATING_TIER[ratingStatusOf(b.evaluation)]
+  return ratingTier(ratingStatusOf(a.evaluation)) - ratingTier(ratingStatusOf(b.evaluation))
     || b.evaluation.score - a.evaluation.score
     || (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0);
 }

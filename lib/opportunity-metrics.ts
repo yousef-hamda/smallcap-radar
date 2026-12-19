@@ -6,6 +6,7 @@ import {intrinsicValuationGrade,type OpportunityThesis} from './opportunity-thes
 import {hasVerifiedShareRatio} from './research';
 import {RATING_MODELS,businessKindForSic,peerMetricsForFamily,sicFromEvidenceTag,type BusinessKind,type MetricId,type RatingModelId} from './sector-models';
 import type {IndustryObservation} from './industry-grades';
+import {METRIC_DEPENDENCIES,conflictAffectsKeys} from './opportunity-conflicts';
 
 /** Every ratio the rating models use, read from the saved snapshot only.
  *
@@ -130,17 +131,21 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
  if(ocf)flows.operatingCashFlow=ocf;
  flows.revenue=finite(now.revenue)?{value:now.revenue,sources:cite('revenue')}:annual('revenue',55);
  flows.netIncome=finite(now.netIncome)?{value:now.netIncome,sources:cite('netIncome')}:annual('netIncome',55);
- // Capital spending can only lower free cash flow. When it is not reported and
- // operations already burn cash, operating cash flow is the favourable bound
- // and is still negative: the burn is observed, not missing.
- flows.freeCashFlow=ocf&&finite(now.capex)?{value:ocf.value-Math.abs(now.capex),sources:cite('operatingCashFlow','capex')}
-  :annual('fcf',55)??(ocf&&ocf.value<0?{...ocf,bounded:true}:undefined);
- const {revenue,netIncome,freeCashFlow}=flows,cashFlow=freeCashFlow??ocf;
+ // Free cash flow needs the capital spending. Operating cash flow alone is
+ // only its favourable bound, so every ratio built on free cash flow (margin,
+ // yield, runway, conversion) is missing when capex is not reported. The one
+ // thing the bound does prove is a burn: when operations already lose cash,
+ // free cash flow is negative too, which selects the loss model.
+ flows.freeCashFlow=ocf&&finite(now.capex)?{value:ocf.value-Math.abs(now.capex),sources:cite('operatingCashFlow','capex')}:annual('fcf',55);
+ const {revenue,netIncome,freeCashFlow}=flows,cashFlow=freeCashFlow??(ocf&&ocf.value<0?{...ocf,bounded:true as const}:undefined);
+ const cashFlowNonNegative=!!freeCashFlow&&freeCashFlow.value>=0;
  const sameWindow=(a:Flow,b:Flow)=>{const [x,y]=[a.sources[0],b.sources[0]];return !!x&&!!y&&x.currency===y.currency&&x.periodEnd===y.periodEnd&&x.periodStart===y.periodStart;};
 
  // Two loss signals select the loss model: a net loss with cash flowing out.
  const operatingLoss=finite(now.operatingIncome)&&now.operatingIncome<0;
- const lossMaking=netIncome?netIncome.value<0&&(!cashFlow||cashFlow.value<0):operatingLoss||(!!cashFlow&&cashFlow.value<0);
+ // Only an observed non-negative free cash flow keeps a net loss in the
+ // profitable model; an unknown one does not.
+ const lossMaking=netIncome?netIncome.value<0&&!cashFlowNonNegative:operatingLoss||(!!cashFlow&&cashFlow.value<0);
  const model:RatingModelId|null=kind==='operating'?lossMaking?'loss-making':'operating':kind==='shell'||kind==='asset-holding'||kind==='unclassified'?null:kind;
  /** No sales, a loss and cash going out: ratios to sales do not exist, and that
   * absence is the finding. They are graded zero instead of left out. */
@@ -218,7 +223,10 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
  const overBalance=(flow:number|undefined,base:number|undefined,...ids:ModelFactId[]):MetricReading=>flow===undefined||base===undefined?missing():base<=0?ruled(0,'رصيد صفري أو سالب في المقام',cite(...ids)):observed(flow/base,cite(...ids));
  const fact=(id:ModelFactId)=>finite(now[id])?{value:now[id]!,sources:cite(id)}:undefined;
  const burnYears=():{years:number;sources:Provenance[]}|MetricReading=>{
-  if(!cashFlow)return missing('missing-value','fcf');
+  // Cash divided by operating burn alone is the longest runway the company
+  // could have; that bound would flatter it, so the runway is unknown.
+  if(!freeCashFlow)return missing('missing-value',ocf?'capex':'fcf');
+  const cashFlow=freeCashFlow;
   if(!fullYear(cashFlow))return missing('incompatible-runway-period');
   if(cashFlow.value>=0)return ruled(10,'التدفق النقدي غير سالب',cashFlow.sources);
   if(!liquid)return missing('missing-value','cash');
@@ -230,7 +238,7 @@ export function readCompanyMetrics(snapshot:Snapshot,thesis?:OpportunityThesis):
   'intrinsic-value-sensitivity':()=>{
    // A company that earns nothing for its owners now has no profitable-company
    // value: that is a finding about the company, so it is graded zero.
-   const negative=[netIncome,freeCashFlow].find(flow=>flow&&flow.value<=0);
+   const negative=[netIncome,cashFlow].find(flow=>flow&&flow.value<=0);
    if(negative)return ruled(0,'الربح أو التدفق النقدي الحر الحالي غير موجب',negative.sources);
    const grade=thesis?intrinsicValuationGrade(thesis):null;
    if(grade!==null&&finite(capitalization))return {value:null,grade,sources:thesis!.valuation.sources};
@@ -411,17 +419,39 @@ function piotroski(facts:SecModelFacts|null,snapshot:Snapshot,cite:(...ids:Model
  return answers.length<6?{value:null,sources:[],reason:'insufficient-checks',checks}:{value:passed/answers.length*9,grade:10*passed/answers.length,sources,checks,note:`${passed} من ${answers.length} فحوص متاحة من أصل 9`};
 }
 
-/** The ratios one company contributes to its industry distribution. */
+/** Latest publication or retrieval time in a set of sources and everything
+ * they were derived from; an unreadable time makes the set unusable. */
+function latestEvidenceTime(sources:readonly Provenance[]):number{
+ let latest=-Infinity;
+ const visit=(source:Provenance|undefined,depth:number)=>{
+  if(!source||depth>12){latest=Infinity;return;}
+  for(const time of [source.availableAt,source.retrievedAt]){const ms=evidenceTimestamp(time);latest=Math.max(latest,Number.isFinite(ms)?ms:Infinity);}
+  for(const item of Array.isArray(source.dependencies)?source.dependencies:[])visit(item,depth+1);
+ };
+ for(const source of sources)visit(source,0);
+ return latest;
+}
+
+/** The ratios one company contributes to its industry distribution. A ratio
+ * the company's own rating would withhold for a source conflict is withheld
+ * here too, so it cannot set anybody else's grade. */
 export function industryObservation(snapshot:Snapshot):IndustryObservation|null {
  if(!operatingIssuerMetricsApplicable(snapshot)||!Number.isSafeInteger(snapshot.cik)||snapshot.cik!<=0)return null;
  const metrics=readCompanyMetrics(snapshot),facts=usableModelFacts(snapshot);
  if(metrics.sic===null||metrics.model===null||metrics.kind==='shell'||metrics.kind==='asset-holding'||metrics.kind==='unclassified'||!facts)return null;
  const values:IndustryObservation['metrics']={};
+ let latest=-Infinity;
  for(const {metric} of peerMetricsForFamily(metrics.kind)){
+  if(conflictAffectsKeys(snapshot.sourceConflicts,METRIC_DEPENDENCIES[metric]))continue;
   const reading=metrics.read(metric);
-  if(reading.value!==null&&!reading.bounded&&reading.grade===undefined)values[metric]=Number(reading.value.toPrecision(6));
+  if(reading.value===null||reading.bounded||reading.grade!==undefined)continue;
+  const sources=reading.sources.some(source=>source===snapshot.provenance.marketCap)&&snapshot.provenance.price?[...reading.sources,snapshot.provenance.price]:reading.sources;
+  const time=latestEvidenceTime(sources);
+  if(!Number.isFinite(time))continue;
+  values[metric]=Number(reading.value.toPrecision(6));latest=Math.max(latest,time);
  }
- return {symbol:snapshot.symbol,cik:snapshot.cik!,family:metrics.kind,sic:metrics.sic,end:facts.end,metrics:values};
+ if(!Number.isFinite(Date.parse(snapshot.asOf)))return null;
+ return {symbol:snapshot.symbol,cik:snapshot.cik!,family:metrics.kind,sic:metrics.sic,end:facts.end,asOf:snapshot.asOf,availableAt:new Date(Number.isFinite(latest)?latest:Date.parse(snapshot.asOf)).toISOString(),metrics:values};
 }
 
 export function modelComponents(model:RatingModelId|null){return RATING_MODELS[model??'operating'];}
