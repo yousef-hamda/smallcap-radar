@@ -6,7 +6,8 @@ import {opportunitySpecHash} from './opportunity-spec';
 import {processScanBatch,startScan} from './scanner';
 import {scoreboardTick} from './scoreboard';
 
-const EVALUATION_BUDGET_MS=15_000;
+// Rating slices hold the server; past 4 s, page reads queue behind them.
+const EVALUATION_BUDGET_MS=4_000;
 
 /** One bounded tick; durable scanner leases arbitrate scheduler, browser and batons. */
 export async function scheduledScanTick(now=Date.now(),capacity?:{reusableBytes:number;filesystemFreeBytes:number}) {

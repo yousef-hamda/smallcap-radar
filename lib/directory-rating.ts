@@ -89,7 +89,9 @@ const MAX_PUBLICATION_ATTEMPTS=3;
  * whenever too few common shares have a recent price, the previously published
  * list stays visible with its own date. Slices run back to back for `budgetMs`:
  * one slice per two-second scheduler tick made this pass take 39 minutes. */
-export async function advanceDirectoryPublication(run:any,pageSize:number,capturedAt?:string,budgetMs=20_000){
+// Slices hold the server: 20 s slices made pages wait about 20 s and some fail
+// (2026-12-19), so 4 s keeps reads responsive; the pass takes a little longer.
+export async function advanceDirectoryPublication(run:any,pageSize:number,capturedAt?:string,budgetMs=4_000){
  const d=db(),id=directoryRatingId(run.id),key=directoryRatingKey(run.id),attemptKey=`universe:${run.id}:directory-attempts`;
  const save=(state:any)=>d.prepare("INSERT OR REPLACE INTO raw_cache(key,source,retrieved_at,payload) VALUES(?,'directory rating checkpoint',?,?)").bind(key,new Date().toISOString(),JSON.stringify(state)).run();
  const saved=await d.prepare('SELECT payload FROM raw_cache WHERE key=?').bind(key).first() as any;

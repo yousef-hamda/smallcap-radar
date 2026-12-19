@@ -107,7 +107,8 @@ export async function abandonQuoteRefresh(runId:string){
 /** Replace quotes that went stale while a scan was stalled. Progress is saved
  * per page, so a restart resumes. `attemptedAt` restarts the staleness clock on
  * success and on failure alike: one attempt per episode, never a loop. */
-export async function refreshStaleQuotes(run:any,pageSize:number,budgetMs=20_000,now=()=>Date.now()):Promise<{done:boolean;state:QuoteRefreshState|null}>{
+// 4 s slices so page reads are never queued long behind a tick.
+export async function refreshStaleQuotes(run:any,pageSize:number,budgetMs=4_000,now=()=>Date.now()):Promise<{done:boolean;state:QuoteRefreshState|null}>{
  let state=await readQuoteRefresh(run.id);
  if(!state){
   const prefix=`universe:${run.id}:quotes:`,oldest=await db().prepare('SELECT MIN(retrieved_at) AS at FROM raw_cache WHERE key>=? AND key<?').bind(prefix,`${prefix}￿`).first() as any;
