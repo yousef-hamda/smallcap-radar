@@ -244,10 +244,11 @@ test('browser uses canonical grades from newer rubric releases without recalcula
  const snapshot=valuationFixture(),evaluation=evaluateOpportunity(snapshot),compact={symbol:snapshot.symbol,name:snapshot.name,asOf:snapshot.asOf,provenance:{}};
  const newer={...evaluation,hash:'future-release',evaluationHash:'future-release:stable'};
  assert.equal(canonicalRating(compact,newer),newer);
- // Replaced: evaluations carrying ratingStatus are checked server-side by
- // isCurrentOpportunityEvaluation; the browser checks identity and ranges only.
+ // Evaluations carrying ratingStatus are checked against the status contract:
+ // known status (own key only), status agrees with coverage, and points add up.
  assert.ok(newer.ratingStatus);
- for(const invalid of [{...newer,ratingStatus:'rated',score:101},{...newer,ratingStatus:'rated',score:Number.NaN},{...newer,ratingStatus:'unknown-tier'},{...newer,dataCoveragePct:120},{...newer,asOf:'2020-01-01'},{...newer,evaluationHash:'other:stable'},{...newer,factors:undefined}])assert.throws(()=>canonicalRating(compact,invalid));
+ for(const invalid of [{...newer,ratingStatus:'rated',score:101},{...newer,ratingStatus:'rated',score:Number.NaN},{...newer,ratingStatus:'unknown-tier'},{...newer,ratingStatus:'constructor'},{...newer,dataCoveragePct:120},{...newer,asOf:'2020-01-01'},{...newer,evaluationHash:'other:stable'},{...newer,factors:undefined},
+  {...newer,dataCoveragePct:newer.ratingStatus==='rated'?65:90},{...newer,score:newer.score+1},{...newer,factors:newer.factors.map((factor,index)=>index?factor:{...factor,points:factor.points+.01})}])assert.throws(()=>canonicalRating(compact,invalid));
  const legacy={...newer};delete legacy.ratingStatus;assert.throws(()=>canonicalRating(compact,legacy),'without a status the fixed-weight check still applies');
  assert.throws(()=>canonicalRating(compact,undefined));
 });

@@ -7,7 +7,7 @@ import {fixtures} from '../../.test-build/fixtures.mjs';
 import {ensureSchema,db,currentHash,insertSnapshot,invalidateStateCache,publishRunAggregatesBatch,advanceRunEvaluationsBatch,readCanonicalCompany} from '../../.test-build/storage.mjs';
 import {GET} from '../../.test-build/radar-api.mjs';
 import {GET as reportGET} from '../../.test-build/scan-report-api.mjs';
-import {compareRatings} from '../../.test-build/rating-status.mjs';
+import {compareRatings,opportunityFactorPoints,opportunityPointsTotal} from '../../.test-build/rating-status.mjs';
 import {canonicalRating} from '../../.test-build/canonical-rating.mjs';
 import {evaluateOpportunity} from '../../.test-build/opportunity-engine.mjs';
 await ensureSchema();
@@ -16,6 +16,14 @@ const finish=async runId=>{for(let tick=0;tick<500;tick++)if((await advanceRunEv
 const aggregate=async runId=>{for(let tick=0;tick<500;tick++)if((await publishRunAggregatesBatch(runId,3)).done)return;assert.fail('aggregates never finished');};
 // Scores are deliberately out of line with the standings: a high leftover number
 // on an unrated listing must never lift it above a real rating.
+// The browser check (review S4) recomputes a scored card from its factors, so
+// scored fixtures carry factors that add up: every factor graded score/10 on
+// weights that sum to 100 with catalysts outside the score.
+const EFFECTIVE=[31.25,0,18.75,15,12.5,12.5,6.25,3.75];
+function consistent(evaluation,score,ratingStatus,dataCoveragePct){
+ const factors=evaluation.factors.map((factor,index)=>({...factor,score:score/10,effectiveWeight:EFFECTIVE[index],excluded:EFFECTIVE[index]===0,points:opportunityFactorPoints(score/10,EFFECTIVE[index])}));
+ return {...evaluation,ratingStatus,dataCoveragePct,factors,score:opportunityPointsTotal(factors)};
+}
 const standings=[['TIER-A','partial',70],['TIER-B','rated',40],['TIER-C','insufficient',99],['TIER-D','not-rated',100],['TIER-E','rated',40],['TIER-F','partial',20],['TIER-G','rated',55],['TIER-H','insufficient',12]];
 const runId='rating-tiers';
 async function seed(){
@@ -23,7 +31,14 @@ async function seed(){
  for(const [symbol,,]of standings)await insertSnapshot(runId,{...base,symbol,name:`Company ${symbol}`,securityType:symbol==='TIER-D'?'warrant':'common'}).run();
  await finish(runId);
  // Give each row the new contract, then let the real publication rank it again.
- for(const [symbol,status,score]of standings)await db().prepare("UPDATE fundamental_snapshots SET evaluation=json_set(evaluation,'$.opportunity.ratingStatus',?,'$.opportunity.dataCoveragePct',?,'$.opportunity.score',?) WHERE run_id=? AND symbol=?").bind(status,{rated:90,partial:70,insufficient:30,'not-rated':0}[status],score,runId,symbol).run();
+ for(const [symbol,status,score]of standings){
+  const coverage={rated:90,partial:70,insufficient:30,'not-rated':0}[status];
+  if(status==='rated'||status==='partial'){
+   const row=await db().prepare('SELECT evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol=?').bind(runId,symbol).first(),saved=JSON.parse(row.evaluation);
+   saved.opportunity=consistent(saved.opportunity,score,status,coverage);
+   await db().prepare('UPDATE fundamental_snapshots SET evaluation=? WHERE run_id=? AND symbol=?').bind(JSON.stringify(saved),runId,symbol).run();
+  }else await db().prepare("UPDATE fundamental_snapshots SET evaluation=json_set(evaluation,'$.opportunity.ratingStatus',?,'$.opportunity.dataCoveragePct',?,'$.opportunity.score',?) WHERE run_id=? AND symbol=?").bind(status,coverage,score,runId,symbol).run();
+ }
  const rows=(await db().prepare('SELECT symbol,evaluation FROM fundamental_snapshots WHERE run_id=?').bind(runId).all()).results;
  const {ratingOrderSql,ratingTierSql}=await import('../../.test-build/storage.mjs');
  await db().prepare('DELETE FROM opportunity_rankings WHERE run_id=?').bind(runId).run();
@@ -84,8 +99,14 @@ test('forty cards stay far below the 300 KB budget with realistic records',async
 });
 test('the browser check accepts the status contract and keeps the strict check for older ratings',()=>{
  const snapshot={...base},evaluation=evaluateOpportunity(snapshot),legacy=structuredClone(evaluation);delete legacy.ratingStatus;delete legacy.dataCoveragePct;
- for(const value of [{ratingStatus:'partial',score:50,dataCoveragePct:70},{ratingStatus:'not-rated',score:0,factors:[]},{ratingStatus:'insufficient',score:0,dataCoveragePct:10}])assert.ok(canonicalRating(snapshot,{...structuredClone(evaluation),...value}));
- for(const value of [{ratingStatus:'excellent'},{ratingStatus:'rated',score:140},{ratingStatus:'rated',score:NaN},{ratingStatus:'rated',dataCoveragePct:140},{ratingStatus:'rated',asOf:'2001-01-01'}])assert.throws(()=>canonicalRating(snapshot,{...structuredClone(evaluation),...value}));
+ // Changed (review S4): the browser now checks the status against coverage and
+ // the points against the effective weights, so the accepted variants must be
+ // internally consistent; an arbitrary score of 50 on these factors is rejected.
+ const unscored={factors:evaluation.factors.map(factor=>({...factor,points:0})),score:0},scored=consistent(structuredClone(evaluation),55,'rated',90);
+ for(const value of [{ratingStatus:'not-rated',score:0,factors:[]},{ratingStatus:'insufficient',dataCoveragePct:10,...unscored},scored,consistent(structuredClone(evaluation),40,'partial',70)])assert.ok(canonicalRating(snapshot,{...structuredClone(evaluation),...value}));
+ for(const value of [{ratingStatus:'excellent'},{ratingStatus:'toString'},{ratingStatus:'rated',score:140},{ratingStatus:'rated',score:NaN},{ratingStatus:'rated',dataCoveragePct:140},{ratingStatus:'rated',asOf:'2001-01-01'},
+  {ratingStatus:'partial',score:50,dataCoveragePct:70},{ratingStatus:'rated',dataCoveragePct:40},{ratingStatus:'rated',dataCoveragePct:undefined},{ratingStatus:'insufficient',dataCoveragePct:10,score:5},{ratingStatus:'insufficient',dataCoveragePct:70,...unscored}])assert.throws(()=>canonicalRating(snapshot,{...structuredClone(evaluation),...value}));
+ for(const value of [{score:scored.score+.01},{dataCoveragePct:70},{factors:scored.factors.map((factor,index)=>index?factor:{...factor,points:factor.points+.01})},{factors:scored.factors.map((factor,index)=>index===1?{...factor,excluded:false}:factor)}])assert.throws(()=>canonicalRating(snapshot,{...scored,...value}));
  if(evaluation.ratingStatus===undefined){assert.ok(canonicalRating(snapshot,legacy));assert.throws(()=>canonicalRating(snapshot,{...legacy,score:legacy.score+1}));}
 });
 test('the migration upgrades an old database in place, keeps its rows and matches the runtime schema',()=>{
