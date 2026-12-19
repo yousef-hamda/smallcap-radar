@@ -1,5 +1,11 @@
 # Project memory — Small-Cap Radar
 
+## December 19 new rating release (current)
+
+- Live: deployment `a1207599`, commit `5a8e8ba` (rating spec `2.2.0-sector-models`). Earlier releases on Dec 18–19: fresh early lists, compact cards, results scoreboard, close final at 21:00 UTC. Details, backups and guards: `docs/OPERATIONS_MEMORY.md`, section “December 18–19 releases”.
+- Rating rule approved by the owner on 2026-12-18: coverage below 60% shows no number (insufficient), 60–80% is partial and ranks after rated, 80% and above is rated; missing components leave the denominator; catalysts count only with a source-reviewed material event.
+- The old list stays on show (marked previous method) until scan `ac9cd5f8` (started 2026-12-19 13:47 UTC) passes the release guards. Next: check whether it published or was refused and why, hand-review the top 50, deploy `6df5191` when no scan runs, and watch the scoreboard over time.
+
 ## December 15 portfolio save fix (deployed)
 
 - **Release:** commit `b33ef83`, Railway deployment `3b41c6ee-6b1d-4c3f-9c7d-a8f8230a0591` (`SUCCESS`). Read-only live checks returned 200; a live save with six or more symbols was not tested.
