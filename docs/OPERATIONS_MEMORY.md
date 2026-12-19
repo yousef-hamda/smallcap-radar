@@ -1,5 +1,15 @@
 # Operations memory — Railway
 
+## December 18–19 releases: fresh quotes, compact list, results record (current)
+
+- **Backup first (2026-12-17):** consistent copy made in a read transaction on the server, downloaded and verified locally: sha256 matches, `PRAGMA quick_check` ok, counts match (374,186 snapshots, 15 watchlist rows, 60 runs, 336,225 archives). Kept in the git-ignored `.verification/production-2026-12-17/`.
+- **Release 1 (deployment `77feb4e3`, commit `e48b2ad`, 2026-12-18):** the early list is built only from the scan's own quotes (it used to republish the previous run's prices, so October prices appeared under December dates); history skips warrants, rights, units and preferreds and fetches only missing recent bars; nightly SEC bulk copy served on loopback (`RADAR_SEC_BULK=0` turns it off; needs `SEC_USER_AGENT` and the volume); compact list cards (40 rows: 861 KB → 8.7 KB gzip); append-only results scoreboard (`/api/scoreboard`, recorded by `scoreboardTick` in the scheduler). Schema change is additive only.
+- **Release 1.1 (deployment `e5b007ff`, branch `release/1.1-session-close`, commit `581291c`, 2026-12-19):** a session close counts once final at 21:00 UTC. The Yahoo parser, split events and technical rows waited until 23:59 UTC, so every evening scan dropped that day's close.
+- **First scan on the new code (`e3716c16`, 2026-12-18 21:42 → 2026-12-19 01:30 UTC):** 3h48m (was 5–7 h); early list published after 11 minutes (was 39). 202 of 5,984 marked failed: 144 SEC 404s (no Company Facts file for that issuer), 47 history timeouts (mostly dash-suffixed share classes typed `unknown`, so not skipped), a few provider timeouts.
+- **How to deploy:** the CLI's linked default service is Postgres, so always pass `--service smallcap-radar`. Deploy from a clean export so the untracked `.claude/worktrees` copies are not uploaded: `git archive <commit> | tar -x -C <dir>` then `railway up <dir> --path-as-root --service smallcap-radar --detach`. Check that no scan is mid-run first. The main branch `codex/opportunity-algorithm-20261012` holds the unreleased new rating, so hotfixes ship from a release branch cut from the live commit.
+- **Pending:** the new rating (sector models, coverage-based status) is merged on the main branch but not deployed. Before deploying: dry run on a backup copy, deploy only when no scan is active and the newest finished run has a short capture span (a run spanning more than 7 days must not publish under the shared cutoff).
+
+
 ## December 15 full-volume incident (resolved)
 
 - **Symptom:** data pages returned 503 `internal error; reference = ...`; logs showed `SQLITE_IOERR_SHMSIZE`. The 20,000 MB app volume was full.
