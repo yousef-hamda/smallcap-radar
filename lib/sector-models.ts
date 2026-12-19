@@ -40,7 +40,9 @@ export function sicFromEvidenceTag(tag:string|undefined):number|null{
 
 /** Monotonic piecewise-linear grade on 0–10. A small change in the input can
  * only make a small change in the grade; outside the ends the grade is flat. */
-export function gradeOnCurve(curve:Curve,value:number):number {
+/** A value that is not a finite number has no grade, never the top one. */
+export function gradeOnCurve(curve:Curve,value:number):number|null {
+ if(!Number.isFinite(value))return null;
  if(value<=curve[0][0])return curve[0][1];
  for(let index=1;index<curve.length;index++){
   const [x1,y1]=curve[index];

@@ -112,7 +112,14 @@ test('negative evidence still bites when the rest is incomplete',()=>{
  assert.equal(metrics.read('gross-margin').grade,0,'no reported sales with a loss and cash burn is graded, not skipped');
  assert.equal(metrics.read('sales-multiple').grade,0);assert.equal(metrics.read('price-sales').grade,0);
  const capexMissing=readCompanyMetrics(company({cap:500,current:{revenue:100,netIncome:-10,operatingCashFlow:-30,cash:100,assets:300,equity:200}}));
- assert.ok(capexMissing.read('months-of-cash').value>0,'operating cash burn without capex still measures the runway');
+ // Changed (review S2): cash ÷ operating burn is the longest runway the company
+ // could have, so without capex the runway and every free-cash-flow ratio are
+ // missing; the burn itself still selects the loss model.
+ assert.equal(capexMissing.model,'loss-making');
+ for(const id of ['months-of-cash','runway','fcf-margin','fcf-yield'])assert.equal(capexMissing.read(id).value,null,`${id} is not computed from operating cash flow alone`);
+ const capexUnknownProfit=readCompanyMetrics(company({cap:500,current:{revenue:100,netIncome:-10,operatingCashFlow:30,cash:100,assets:300,equity:200}}));
+ assert.equal(capexUnknownProfit.model,'loss-making','positive operating cash flow with unknown capex does not move a net loss into the profitable model');
+ assert.equal(capexUnknownProfit.read('runway').grade,undefined,'and does not earn the full runway grade');assert.equal(capexUnknownProfit.read('runway').value,null);
  const negativeOwnerEarnings=readCompanyMetrics(company({cap:500,current:{revenue:100,grossProfit:50,netIncome:5,operatingCashFlow:5,capex:30,cash:10,assets:300,equity:200}}));
  assert.equal(negativeOwnerEarnings.model,'operating');assert.equal(negativeOwnerEarnings.read('intrinsic-value-sensitivity').grade,0);
  const severe=evaluateOpportunity({...operating.strong(),deathSpiral:'severe'});
@@ -137,14 +144,14 @@ test('coverage boundaries: below 60 has no score, 60 up to 80 is partial, 80 and
 });
 
 test('industry percentiles: distinct issuers, mid-rank ties, outliers by rank and widening for small groups',()=>{
- const observation=(cik,sic,value,symbol=`S${cik}`)=>({symbol,cik,family:'operating',sic,end:'2026-06-30',metrics:{'profit-margin':value,'cash-debt':.5}});
+ const observation=(cik,sic,value,symbol=`S${cik}`)=>({symbol,cik,family:'operating',sic,end:'2026-06-30',asOf:'2026-10-02T00:00:00.000Z',availableAt:'2026-08-01T00:00:00.000Z',metrics:{'profit-margin':value,'cash-debt':.5}});
  const rows=Array.from({length:12},(_,index)=>observation(index+1,3571,index<4?.1:index/100));
  rows.push(observation(1,3571,.1,'S1B'),{...observation(2,3571,.1,'S2B'),metrics:{'profit-margin':.1,'cash-debt':.9}});
  const unique=uniqueIndustryIssuers(rows);assert.equal(unique.length,12,'one vote per issuer');assert.equal(unique.find(item=>item.cik===2).metrics['cash-debt'],undefined,'a company ratio the listings disagree on is dropped');
  const distributions=buildIndustryDistributions(rows),context=buildIndustryContext(observation(1,3571,.1),distributions);
  assert.equal(context.metrics['profit-margin'].level,4);assert.equal(context.metrics['profit-margin'].count,12);assert.equal(context.metrics['profit-margin'].equal,5,'the four ties plus the issuer at 0.10');
- const tie=industryGrade(context,'operating',3571,'profit-margin',.1,true);assert.ok(Math.abs(tie.grade-(5+(10*(6+2.5)/12-5)*12/(12+PEER_SHRINK_ISSUERS)))<1e-12,'mid-rank, shrunk toward the middle by group size');
- assert.equal(industryGrade(context,'operating',3571,'profit-margin',.11,true),null,'a saved position for another value is ignored');
+ const tie=industryGrade(context,'operating',3571,'profit-margin',.1,true,'2026-10-02T00:00:00.000Z');assert.ok(Math.abs(tie.grade-(5+(10*(6+2.5)/12-5)*12/(12+PEER_SHRINK_ISSUERS)))<1e-12,'mid-rank, shrunk toward the middle by group size');
+ assert.equal(industryGrade(context,'operating',3571,'profit-margin',.11,true,'2026-10-02T00:00:00.000Z'),null,'a saved position for another value is ignored');
  const outlier=buildIndustryContext(observation(1,3571,.1),buildIndustryDistributions([...rows,observation(99,3571,1e9)]));
  assert.equal(outlier.metrics['profit-margin'].below,context.metrics['profit-margin'].below,'an extreme peer moves nobody by more than one rank');
  const small=Array.from({length:MINIMUM_INDUSTRY_ISSUERS-1},(_,index)=>observation(index+1,3572,index/10));
@@ -229,6 +236,7 @@ test('scan clock: split evidence fetched during the stage makes dilution observa
  const row=asOf=>({symbol:'SYN',asOf,shareCountRatio:1.04,dilution:.04,splitAdjusted:false,provenance:{shareCountRatio:raw,dilution:raw}});
  assert.equal(hasVerifiedShareRatio(reviewShareSplits(row(stage),[],'2025-06-01','2026-10-02',history)),false,'the old stage clock rejected its own evidence');
  assert.equal(scanEvidenceAsOf(stage,fetched),fetched);assert.equal(scanEvidenceAsOf(fetched,stage),fetched);assert.equal(scanEvidenceAsOf(stage,undefined),stage);
+ assert.equal(scanEvidenceAsOf(stage,'2099-01-01T00:00:00.000Z',Date.parse(fetched)),fetched,'a retrieval time past the real clock is clamped to it');
  const reviewed=reviewShareSplits(row(scanEvidenceAsOf(stage,fetched)),[],'2025-06-01','2026-10-02',history);
  assert.equal(hasVerifiedShareRatio(reviewed),true);assert.ok(Math.abs(reviewed.dilution-.04)<1e-12);
  const unsure=reviewShareSplits(row(scanEvidenceAsOf(stage,fetched)),null,'2025-06-01','2026-10-02',history);
@@ -245,8 +253,8 @@ test('asset-holding companies: a balance sheet mostly in digital assets gets no 
 });
 
 test('small peer groups count less: the same top rank moves the grade less among 10 than among 100',()=>{
- const context=count=>({version:'industry-percentiles-v1',family:'operating',sic:3571,metrics:{'profit-margin':{value:.3,level:4,count,below:count-1,equal:1}}});
- const few=industryGrade(context(10),'operating',3571,'profit-margin',.3,true).grade,many=industryGrade(context(100),'operating',3571,'profit-margin',.3,true).grade;
+ const at='2026-10-02T00:00:00.000Z',context=count=>({version:'industry-percentiles-v2',family:'operating',sic:3571,asOf:at,metrics:{'profit-margin':{value:.3,level:4,count,below:count-1,equal:1}}});
+ const few=industryGrade(context(10),'operating',3571,'profit-margin',.3,true,at).grade,many=industryGrade(context(100),'operating',3571,'profit-margin',.3,true,at).grade;
  assert.ok(few<many&&few>5&&many<10);assert.ok(Math.abs(few-(5+(9.5-5)*10/20))<1e-12);
 });
 
@@ -288,7 +296,20 @@ test('the published spec records the constants the code applies, and they change
  const {OPPORTUNITY_SPEC}=await import('../../.test-build/opportunity-spec.mjs');
  const {ASSET_HOLDING_SHARE}=await import('../../.test-build/opportunity-metrics.mjs');
  assert.equal(OPPORTUNITY_SPEC.peerShrinkIssuers,PEER_SHRINK_ISSUERS);assert.equal(OPPORTUNITY_SPEC.minimumIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS);assert.equal(OPPORTUNITY_SPEC.assetHoldingShare,ASSET_HOLDING_SHARE);
- assert.equal(OPPORTUNITY_SPEC.version,'2.1.0-sector-models');
+ assert.equal(OPPORTUNITY_SPEC.version,'2.2.0-sector-models');
+});
+
+// Guards the rubric hash against code-only changes. If this fails, a change to
+// classification, metric formulas or curves moved grades: raise
+// RUBRIC_CODE_VERSION in lib/opportunity-spec.ts and pin the new fingerprint.
+test('the rating-code fingerprint is pinned to RUBRIC_CODE_VERSION',async()=>{
+ const {RUBRIC_CODE_VERSION}=await import('../../.test-build/opportunity-spec.mjs');
+ const {businessKindForSic,gradeOnCurve,CURVES}=await import('../../.test-build/sector-models.mjs');
+ const kinds=Array.from({length:9999},(_,index)=>businessKindForSic(index+1)).join(',');
+ const curves=Object.entries(CURVES).map(([id,curve])=>[id,[-1e9,-1,-.1,0,.01,.05,.1,.2,.5,1,2,5,20,1e9].map(x=>gradeOnCurve(curve,x))]);
+ const metrics=[operating.strong(),operating.weak(),company({cap:500,current:{revenue:100,netIncome:-10,operatingCashFlow:30,cash:100,assets:300,equity:200}})].map(row=>{const read=readCompanyMetrics(row);return [read.model,read.kind,Object.keys(RATING_MODELS).length,...['sales-multiple','fcf-yield','cash-debt','fcf-margin','runway','profit-margin','cash-conversion','gross-margin','growth','price-sales','book-yield'].map(id=>{const item=read.read(id);return [item.value,item.grade??null,item.reason??null];})];});
+ const text=JSON.stringify([kinds,curves,metrics]);let hash=2166136261;for(const character of text){hash^=character.charCodeAt(0);hash=Math.imul(hash,16777619);}
+ assert.deepEqual([RUBRIC_CODE_VERSION,(hash>>>0).toString(16)],[3,'9b8fbfc0']);
 });
 
 test('scan path: an ordinary operating company with SEC facts and a submissions SIC is rated, not insufficient',async()=>{
@@ -313,4 +334,30 @@ test('scan path: an ordinary operating company with SEC facts and a submissions 
  snapshot=applySecModelResearch(snapshot,payload,{splits:[],coverageStart:'2025-06-01',coverageEnd:'2026-10-02',evidence:chart});
  const result=evaluateOpportunity(snapshot);
  assert.equal(result.ratingModel,'operating');assert.ok(['rated','partial'].includes(result.ratingStatus),`${result.ratingStatus} at ${result.dataCoveragePct}%`);assert.ok(result.score>0);
+});
+
+test('peer distributions are point-in-time: a peer filing or price after the company\'s cutoff changes nothing',()=>{
+ const at='2026-10-02T00:00:00.000Z',later='2026-10-02T05:00:00.000Z';
+ const observation=(cik,value,availableAt='2026-08-01T00:00:00.000Z',asOf=at)=>({symbol:`S${cik}`,cik,family:'operating',sic:3571,end:'2026-06-30',asOf,availableAt,metrics:{'profit-margin':value}});
+ const rows=Array.from({length:12},(_,index)=>observation(index+1,index/100));
+ const before=buildIndustryContext(rows[5],buildIndustryDistributions(rows));
+ // Peer 12 files a 10-Q three hours after the company's cutoff: its newer ratio
+ // and every new peer that appears only then are invisible to this rating.
+ const after=[...rows.slice(0,11),observation(12,.9,later,later),...Array.from({length:30},(_,index)=>observation(100+index,.5,later,later))];
+ const context=buildIndustryContext(rows[5],buildIndustryDistributions(after));
+ assert.equal(context.metrics['profit-margin'].count,11,'only peers available at the cutoff count');
+ assert.equal(context.metrics['profit-margin'].below,before.metrics['profit-margin'].below);
+ const late=buildIndustryContext(observation(13,.05,later,later),buildIndustryDistributions(after));
+ assert.equal(late.metrics['profit-margin'].count,42,'a rating cut off later sees them');
+ assert.equal(industryGrade(context,'operating',3571,'profit-margin',.05,true,later),null,'a position built for another cutoff is rejected');
+ assert.ok(industryGrade(context,'operating',3571,'profit-margin',.05,true,at));
+});
+
+test('a source-conflicted ratio stays out of the peer distribution',()=>{
+ const clean=industryObservation(operating.strong());assert.ok(clean.metrics['gross-margin']!==undefined&&clean.metrics['profit-margin']!==undefined);
+ assert.ok(Date.parse(clean.availableAt)<=Date.parse(clean.asOf),'its evidence time is no later than its own cutoff');
+ const conflicted=industryObservation({...operating.strong(),sourceConflicts:['revenue: اختلاف 12% لنفس الفترة بين اللقطتين']});
+ assert.equal(conflicted.metrics['gross-margin'],undefined);assert.equal(conflicted.metrics['profit-margin'],undefined);
+ assert.ok(conflicted.metrics['cash-debt']!==undefined,'ratios the conflict does not touch remain');
+ assert.deepEqual(industryObservation({...operating.strong(),sourceConflicts:['free-form disagreement']}).metrics,{},'an unlocated conflict withholds every ratio');
 });

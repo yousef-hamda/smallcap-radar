@@ -4,16 +4,23 @@ import type {MetricId,PeerFamily} from './sector-models';
  * observation; the observations of one SIC-2 group become sorted value lists;
  * each company then stores only its own position in those lists, so a saved
  * rating replays from its snapshot and can be checked against the lists. */
-export const INDUSTRY_GRADES_VERSION='industry-percentiles-v1' as const;
-/** Distinct issuers, the company itself included, needed at a SIC level. */
+export const INDUSTRY_GRADES_VERSION='industry-percentiles-v2' as const;
+/** Distinct issuers needed at a SIC level. The company itself is one of them,
+ * so nine other issuers are enough. */
 export const MINIMUM_INDUSTRY_ISSUERS=10;
 /** Peer ranks are shrunk toward 5 with weight n/(n+this). */
 export const PEER_SHRINK_ISSUERS=10;
 export type SicLevel=4|3|2;
-export type IndustryObservation={symbol:string;cik:number;family:PeerFamily;sic:number;end:string;metrics:Partial<Record<MetricId,number>>};
-export type IndustryDistribution={version:typeof INDUSTRY_GRADES_VERSION;key:string;level:SicLevel;issuers:number;metrics:Partial<Record<MetricId,number[]>>};
+/** `asOf` is the cutoff of the company's own rating; `availableAt` is the
+ * latest publication or retrieval time among the evidence behind its ratios
+ * (filings, price, capitalization). A peer counts for a company only when its
+ * evidence was available at that company's cutoff. */
+export type IndustryObservation={symbol:string;cik:number;family:PeerFamily;sic:number;end:string;asOf:string;availableAt:string;metrics:Partial<Record<MetricId,number>>};
+/** `at` holds, beside each sorted value, the second from which it was
+ * available (epoch seconds, rounded up). */
+export type IndustryDistribution={version:typeof INDUSTRY_GRADES_VERSION;key:string;level:SicLevel;issuers:number;metrics:Partial<Record<MetricId,number[]>>;at:Partial<Record<MetricId,number[]>>};
 export type IndustryPosition={value:number;level:SicLevel;count:number;below:number;equal:number};
-export type IndustryContext={version:typeof INDUSTRY_GRADES_VERSION;family:PeerFamily;sic:number;metrics:Partial<Record<MetricId,IndustryPosition>>};
+export type IndustryContext={version:typeof INDUSTRY_GRADES_VERSION;family:PeerFamily;sic:number;asOf:string;metrics:Partial<Record<MetricId,IndustryPosition>>};
 
 // Metrics that depend on the quoted price can legitimately differ between two
 // listed classes of one issuer; company-level ratios cannot.
@@ -38,7 +45,10 @@ export function uniqueIndustryIssuers(observations:readonly IndustryObservation[
   if(latest.some(row=>row.sic!==first.sic||row.family!==first.family))return [];
   const metrics=Object.fromEntries(Object.entries(first.metrics).filter(([id,value])=>typeof value==='number'&&Number.isFinite(value)
    &&(PRICE_METRICS.has(id as MetricId)||latest.every(row=>row.metrics[id as MetricId]===undefined||row.metrics[id as MetricId]===value))));
-  return [{...first,metrics}];
+  // Ratios agreed between listings come from the same filings; the price of
+  // the chosen listing is the first's. The latest time covers both.
+  const availableAt=latest.reduce((late,row)=>row.availableAt>late?row.availableAt:late,first.availableAt);
+  return [{...first,availableAt,metrics}];
  });
 }
 
@@ -48,45 +58,55 @@ export function buildIndustryDistributions(observations:readonly IndustryObserva
  const groups=new Map<string,IndustryDistribution>();
  for(const item of uniqueIndustryIssuers(observations))for(const level of levels){
   const key=groupKey(item.family,item.sic,level);
-  const group=groups.get(key)??{version:INDUSTRY_GRADES_VERSION,key,level,issuers:0,metrics:{}};
+  const group=groups.get(key)??{version:INDUSTRY_GRADES_VERSION,key,level,issuers:0,metrics:{},at:{}};
   group.issuers+=1;
-  for(const [id,value] of Object.entries(item.metrics) as Array<[MetricId,number]>)(group.metrics[id]??=[]).push(roundMetric(value));
+  const at=availableSecond(item.availableAt);
+  for(const [id,value] of Object.entries(item.metrics) as Array<[MetricId,number]>){(group.metrics[id]??=[]).push(roundMetric(value));(group.at[id]??=[]).push(at);}
   groups.set(key,group);
  }
- for(const group of groups.values())for(const values of Object.values(group.metrics))values!.sort((a,b)=>a-b);
+ for(const group of groups.values())for(const id of Object.keys(group.metrics) as MetricId[]){
+  const pairs=group.metrics[id]!.map((value,index)=>[value,group.at[id]![index]]).sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+  group.metrics[id]=pairs.map(pair=>pair[0]);group.at[id]=pairs.map(pair=>pair[1]);
+ }
  return [...groups.values()].sort((a,b)=>a.key<b.key?-1:a.key>b.key?1:0);
 }
 
-const lowerBound=(values:readonly number[],target:number,inclusive:boolean)=>{
- let low=0,high=values.length;
- while(low<high){const middle=(low+high)>>1;if(inclusive?values[middle]<=target:values[middle]<target)low=middle+1;else high=middle;}
- return low;
-};
+const availableSecond=(time:string)=>{const ms=Date.parse(time);return Number.isFinite(ms)?Math.ceil(ms/1000):Infinity;};
 
 /** Place one company in the narrowest SIC group that has enough issuers for
- * each ratio separately. Ratios without a large enough group are left out. */
+ * each ratio separately. Ratios without a large enough group are left out.
+ * Only peers whose evidence was available at the company's own cutoff count:
+ * a later filing or price of another company never moves this grade. */
 export function buildIndustryContext(observation:IndustryObservation|null,distributions:readonly IndustryDistribution[]):IndustryContext|undefined{
  if(!observation)return;
+ const cutoff=Math.floor(Date.parse(observation.asOf)/1000);
+ if(!Number.isFinite(cutoff))return;
  const byKey=new Map(distributions.filter(item=>item.version===INDUSTRY_GRADES_VERSION).map(item=>[item.key,item]));
  const metrics:IndustryContext['metrics']={};
  for(const [id,raw] of Object.entries(observation.metrics) as Array<[MetricId,number]>){
   const value=roundMetric(raw);
   for(const level of levels){
-   const values=byKey.get(groupKey(observation.family,observation.sic,level))?.metrics[id];
-   if(!values||values.length<MINIMUM_INDUSTRY_ISSUERS)continue;
-   const below=lowerBound(values,value,false);
-   metrics[id]={value,level,count:values.length,below,equal:lowerBound(values,value,true)-below};
+   const group=byKey.get(groupKey(observation.family,observation.sic,level)),values=group?.metrics[id],at=group?.at?.[id];
+   if(!values||!at||at.length!==values.length)continue;
+   let count=0,below=0,equal=0;
+   for(let index=0;index<values.length;index++){
+    if(!(at[index]<=cutoff))continue;
+    count++;if(values[index]<value)below++;else if(values[index]===value)equal++;
+   }
+   if(count<MINIMUM_INDUSTRY_ISSUERS)continue;
+   metrics[id]={value,level,count,below,equal};
    break;
   }
  }
- return {version:INDUSTRY_GRADES_VERSION,family:observation.family,sic:observation.sic,metrics};
+ return {version:INDUSTRY_GRADES_VERSION,family:observation.family,sic:observation.sic,asOf:observation.asOf,metrics};
 }
 
 /** Mid-rank percentile on 0–10: ties share their middle position. Returns null
  * when the saved position is not this company's current ratio. */
-export function industryGrade(context:IndustryContext|undefined,family:PeerFamily,sic:number,metric:MetricId,value:number,higherIsBetter:boolean):{grade:number;count:number;level:SicLevel}|null{
+export function industryGrade(context:IndustryContext|undefined,family:PeerFamily,sic:number,metric:MetricId,value:number,higherIsBetter:boolean,asOf:string):{grade:number;count:number;level:SicLevel}|null{
  const item=context?.metrics?.[metric];
- if(!context||context.version!==INDUSTRY_GRADES_VERSION||context.family!==family||context.sic!==sic||!item
+ // A position built for another cutoff may include peers this rating could not have seen.
+ if(!context||context.version!==INDUSTRY_GRADES_VERSION||context.family!==family||context.sic!==sic||context.asOf!==asOf||!item
   ||item.value!==roundMetric(value)||!Number.isInteger(item.count)||item.count<MINIMUM_INDUSTRY_ISSUERS
   ||!Number.isInteger(item.below)||!Number.isInteger(item.equal)||item.below<0||item.equal<0||item.below+item.equal>item.count||!levels.includes(item.level))return null;
  const percentile=(item.below+item.equal/2)/item.count,raw=10*(higherIsBetter?percentile:1-percentile);

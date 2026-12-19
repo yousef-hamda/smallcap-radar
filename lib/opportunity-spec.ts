@@ -1,10 +1,11 @@
 import {CURVES,RATING_MODELS} from './sector-models';
-import {ratingStatusForCoverage} from './rating-status';
+import {INDUSTRY_GRADES_VERSION,MINIMUM_INDUSTRY_ISSUERS,PEER_SHRINK_ISSUERS} from './industry-grades';
+import {opportunityFactorPoints,opportunityPointsTotal,ratingStatusForCoverage} from './rating-status';
 
 /** Single shared contract for the unified opportunity category. */
 export const OPPORTUNITY_SPEC = {
   id: 'UNIFIED_OPPORTUNITY',
-  version: '2.1.0-sector-models',
+  version: '2.2.0-sector-models',
   defaultHorizonMonths: 6,
   inventoryPolicy:'complete-official-files-plus-unconfirmed-tracked-listings',
   supportedExchanges:['Nasdaq','NYSE','NYSE American','NYSE Arca','Cboe BZX','IEX','Texas Stock Exchange'],
@@ -69,12 +70,21 @@ export type OpportunityRiskTolerance = 'low' | 'medium' | 'high';
  * equity. A company grade would describe a different instrument. */
 export const NOT_RATED_SECURITY_TYPES:ReadonlySet<string>=new Set(['warrant','right','unit','preferred','debt','fund']);
 
+/** Version of the rating code itself: SIC classification, metric formulas,
+ * peer grading and evidence rules. Raise it with any change to that code that
+ * can move a saved grade; it is part of the rubric hash, so a code-only
+ * deploy re-evaluates every saved rating instead of keeping stale ones.
+ * 3: SIC 6794 rated as operating; point-in-time peer distributions; conflicted
+ * ratios out of peer groups; no free cash flow without capex. */
+export const RUBRIC_CODE_VERSION = 3;
+
 let specHash='';
-/** Identity of the whole rubric: weights, model tables and grading curves. */
+/** Identity of the whole rubric: weights, model tables, grading curves, the
+ * peer-grading constants and the code version. */
 export function opportunitySpecHash() {
   if (specHash) return specHash;
   let hash = 2166136261;
-  for (const character of JSON.stringify([OPPORTUNITY_SPEC, RATING_MODELS, CURVES])) {
+  for (const character of JSON.stringify([OPPORTUNITY_SPEC, RATING_MODELS, CURVES, RUBRIC_CODE_VERSION, INDUSTRY_GRADES_VERSION, MINIMUM_INDUSTRY_ISSUERS, PEER_SHRINK_ISSUERS])) {
     hash ^= character.charCodeAt(0);
     hash = Math.imul(hash, 16777619);
   }
@@ -103,8 +113,7 @@ export function opportunityEffectiveWeights(factors: readonly WeightedFactor[]):
 }
 
 /** Points of one factor in hundredths; the score is their exact sum. */
-export function opportunityFactorPoints(score: number, effectiveWeight: number) { return Math.round(units(score) * units(effectiveWeight) / 1000) / 100; }
-export function opportunityPointsTotal(factors: ReadonlyArray<{ points: number }>) { return factors.reduce((sum, factor) => sum + units(factor.points), 0) / 100; }
+export { opportunityFactorPoints, opportunityPointsTotal } from './rating-status';
 
 /** Recompute a saved rating from its own factors. Screens use this instead of
  * trusting a stored total; it needs no snapshot and no rubric tables. */
