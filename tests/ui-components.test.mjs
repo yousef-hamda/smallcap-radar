@@ -130,7 +130,7 @@ test('a dated saved profile cannot replace a newer completed-session quote',asyn
 test('company profile consumes only the canonical Opportunity evaluation',async()=>{
  const source=await readFile(path.join(root,'app/company-sheet.tsx'),'utf8');
  const route=await readFile(path.join(root,'app/api/company/route.ts'),'utf8');
- assert.match(source,/opportunityEvaluation\.factors\.map\(f=>/);assert.match(source,/outside\?'خارج الدرجة'/);
+ assert.match(source,/opportunityEvaluation\.factors\.map\(f=>/);assert.match(source,/standing\.grade\?\?'خارج الدرجة'/);
  assert.match(source,/displayScore\(opportunityEvaluation\)/);assert.doesNotMatch(source,/opportunityEvaluation\.score\b/,'a raw score is never shown directly');
  assert.match(source,/أدلة القوة المالية والسيولة/);assert.match(source,/unrestrictedCash/);assert.match(source,/النقص يقلل تغطية الأدلة المصدرية للعامل/);
  assert.doesNotMatch(source,/evaluateStrategy|SPECS\.(core|bounce)|فرص الارتداد|القيمة الأساسية/);
@@ -718,6 +718,27 @@ test('factors outside the score are listed as such, with their missing inputs an
  const source=await readFile(path.join(root,'app/company-sheet.tsx'),'utf8');
  const evaluation=engine.evaluateOpportunity({symbol:'NOTE',name:'Fixture',asOf:'2026-10-03T12:00:00Z',provenance:{}},{}, {horizonMonths:9});
  assert.equal(typeof evaluation.ratingNote,'string');assert(evaluation.factors.every(item=>isExcludedFactor(item)&&!/ 0%/.test(weightText(item))));
- assert.match(source,/score==null\?'لا توجد درجة لهذا السهم، فهذا العامل للاطلاع فقط'/);
+ assert.match(source,/\{standing\.reason&&<small>/);
  assert.match(source,/opportunityEvaluation\.ratingNote&&<p className="rating-note">/);assert.match(source,/item\.reason&&<span> · \{item\.reason\}/);
+});
+
+test('a listing without a score prints no factor points or grades, in the sheet and the scan report',async()=>{
+ const {factorStanding}=await vite.ssrLoadModule('/app/rating-display.tsx');
+ const factor=(id,extra={})=>({id,label:id,weight:25,effectiveWeight:40,excluded:false,score:4,points:1.6,...extra});
+ // No score: even a factor with an effective weight reads as outside it, with no number.
+ const unscored=factorStanding({score:0,ratingStatus:'insufficient'},factor('valuation'));
+ assert.deepEqual(unscored,{inScore:false,reason:'لا توجد درجة لهذا السهم، فهذا العامل للاطلاع فقط',weight:'الوزن المعلن 25%',grade:null});
+ assert.equal(factorStanding({score:0,ratingStatus:'not-rated'},factor('valuation')).grade,null);
+ // Scored: the effective weight and the grade; excluded factors give their own reason.
+ assert.deepEqual(factorStanding({score:61,ratingStatus:'partial'},factor('valuation')),{inScore:true,reason:null,weight:'الوزن الفعلي 40% (المعلن 25%)',grade:'4.00 / 10'});
+ assert.equal(factorStanding({score:61,ratingStatus:'rated'},factor('catalysts',{excluded:true,effectiveWeight:0})).reason,'معلومة غير مؤكدة من الإفصاحات، لا تدخل في الدرجة');
+ const noData=factorStanding({score:61,ratingStatus:'rated'},factor('management',{excluded:true,effectiveWeight:0,score:0}));
+ assert.equal(noData.reason,'لم تتوفر بيانات كافية لهذا العامل، فهو خارج الدرجة');assert.equal(noData.grade,null);assert.equal(noData.weight,'الوزن المعلن 25%');
+ // Ratings saved before the status contract keep their grade at the published weight.
+ assert.deepEqual(factorStanding({score:55},{id:'valuation',weight:25,score:6,points:1.5}),{inScore:true,reason:null,weight:'الوزن 25%',grade:'6.00 / 10'});
+ const [report,sheet]=await Promise.all(['app/scan-report.tsx','app/company-sheet.tsx'].map(file=>readFile(path.join(root,file),'utf8')));
+ assert.match(report,/const standing=factorStanding\(evaluation,factor\)/);assert.match(report,/\{standing\.grade\?`\$\{factor\.points\.toFixed\(3\)\} نقطة/);assert.match(report,/خارج الدرجة · \$\{standing\.reason\}/);
+ assert.doesNotMatch(report,/معلومة غير مؤكدة'/,'only catalysts are called unconfirmed, through the shared helper');
+ assert.match(sheet,/standing=factorStanding\(opportunityEvaluation,f\)/);assert.match(sheet,/\{standing\.grade\?\?'خارج الدرجة'\}/);
+ for(const source of [report,sheet])assert.doesNotMatch(source,/\$\{f(actor)?\.score\.toFixed\(2\)\} \/ 10/,'factor grades are printed only through factorStanding');
 });

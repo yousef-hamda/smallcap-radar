@@ -27,6 +27,15 @@ type Factor=OpportunityEvaluation['factors'][number];
 export const isExcludedFactor=(factor:Factor)=>factor.excluded===true||factor.effectiveWeight===0||factor.weight===0;
 /** The share of this listing's score, when the engine reports it. */
 export const weightText=(factor:Factor)=>isExcludedFactor(factor)?`الوزن المعلن ${factor.weight}%`:factor.effectiveWeight!=null&&factor.effectiveWeight!==factor.weight?`الوزن الفعلي ${factor.effectiveWeight}% (المعلن ${factor.weight}%)`:`الوزن ${factor.weight}%`;
+/** How one factor reads on a screen. A factor's grade and weight count only
+ * when the listing has a score and the factor is part of it; otherwise it is
+ * outside the score with the reason, never a number that could read as zero.
+ * Older ratings without a status count every factor at its weight. */
+export function factorStanding(evaluation:Pick<OpportunityEvaluation,'score'|'ratingStatus'>,factor:Factor){
+ const listingScored=displayScore(evaluation)!=null,inScore=listingScored&&!isExcludedFactor(factor);
+ const reason=inScore?null:!listingScored?'لا توجد درجة لهذا السهم، فهذا العامل للاطلاع فقط':factor.id==='catalysts'?'معلومة غير مؤكدة من الإفصاحات، لا تدخل في الدرجة':'لم تتوفر بيانات كافية لهذا العامل، فهو خارج الدرجة';
+ return {inScore,reason,weight:inScore?weightText(factor):`الوزن المعلن ${factor.weight}%`,grade:inScore&&Number.isFinite(factor.score)?`${factor.score.toFixed(2)} / 10`:null};
+}
 export const componentLabel=(id:string,fallback:Record<string,string>={})=>RATING_COMPONENT_LABELS[id]??fallback[id]??id;
 type Missing={name:string;reason:string|null};
 /** What a grade used and what it lacked, with the reason when one is known.
