@@ -34,6 +34,7 @@ const runResearchConflictCache=new Map<string,{revision:number;count:number}>();
 const STATE_CACHE_TTL=5_000;
 const STATE_CACHE_LIMIT=64;
 const STATE_CACHE_BYTES=4*1024*1024;
+const distributionCache=new Map<string,IndustryDistribution>(),DISTRIBUTION_CACHE_LIMIT=256;
 function evaluateSnapshotOpportunity(snapshot:Snapshot){return evaluateOpportunityDossier(snapshot,opportunityDossierFromSnapshot(snapshot));}
 export function invalidateStateCache(){stateCache.clear();runSummaryCache.clear();runCoverageCache.clear();runResearchConflictCache.clear();}
 
@@ -602,7 +603,15 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
    const targets=[];
    for(const raw of rows){const restored=await restoreArchivedRow(raw);const snapshot=ratingInput(JSON.parse(restored.payload));targets.push({raw,restored,snapshot,own:industryObservation(snapshot)});}
    const keys=[...new Set(targets.flatMap(target=>target.own?industryKeys(target.own):[]))];
-   const distributions=new Map<string,IndustryDistribution>(keys.length?((await d.prepare(`SELECT key,payload FROM opportunity_industry_distributions WHERE run_id=? AND generation=? AND key IN (${keys.map(()=>'?').join(',')})`).bind(runId,generation,...keys).all()).results as any[]).map(row=>[String(row.key),JSON.parse(row.payload)]):[]);
+   // A generation's distributions do not change once written, so parsed ones
+   // are reused across batches; reads stay under the 100-binding limit.
+   const distributions=new Map<string,IndustryDistribution>(),wanted:string[]=[];
+   for(const key of keys){const cached=distributionCache.get(`${runId}\u0000${generation}\u0000${key}`);if(cached)distributions.set(key,cached);else wanted.push(key);}
+   for(let index=0;index<wanted.length;index+=90){const part=wanted.slice(index,index+90);
+    for(const row of (await d.prepare(`SELECT key,payload FROM opportunity_industry_distributions WHERE run_id=? AND generation=? AND key IN (${part.map(()=>'?').join(',')})`).bind(runId,generation,...part).all()).results as any[]){
+     const value=JSON.parse(row.payload) as IndustryDistribution;distributions.set(String(row.key),value);
+     distributionCache.set(`${runId}\u0000${generation}\u0000${row.key}`,value);if(distributionCache.size>DISTRIBUTION_CACHE_LIMIT)distributionCache.delete(distributionCache.keys().next().value!);
+    }}
    const ciks=[...new Set(targets.map(target=>Number(target.snapshot.cik)).filter(cik=>Number.isSafeInteger(cik)&&cik>0))];
    const counts=ciks.length?(await d.prepare(`SELECT cik,listing_count AS count FROM opportunity_issuer_listing_counts WHERE run_id=? AND generation=? AND cik IN (${ciks.map(()=>'?').join(',')})`).bind(runId,generation,...ciks).all()).results as any[]:[];
    const classCounts=new Map(counts.map(row=>[Number(row.cik),Number(row.count)]));

@@ -1352,9 +1352,17 @@ test('orphaned evaluation staging cleanup removes thousands of bounded rows per 
  const {maintainHistoricalStorage}=await import('../../.test-build/snapshot-archive.mjs'),runId='orphan-evaluation-staging',generation='old-generation',count=2001;
  for(let start=0;start<count;start+=100){const writes=[];for(let index=start;index<Math.min(count,start+100);index++)writes.push(db().prepare('INSERT INTO opportunity_peer_candidates(run_id,generation,symbol,cik,payload) VALUES(?,?,?,?,?)').bind(runId,generation,`ORPHAN-${String(index).padStart(5,'0')}`,index+1,'{}'));await db().batch(writes);}
  await db().prepare("INSERT INTO opportunity_evaluation_jobs(run_id,generation,input_revision,expected_revision,rubric_hash,phase) VALUES(?,?,0,0,'invalid-rubric','failed')").bind(runId,generation).run();
+ // Industry rows of the failed job are orphans too; a complete job keeps its distributions.
+ await db().prepare("INSERT INTO opportunity_industry_issuers(run_id,generation,cik,partition,payload) VALUES(?,?,1,'operating:2:35','{}')").bind(runId,generation).run();
+ await db().prepare("INSERT INTO opportunity_industry_distributions(run_id,generation,key,payload) VALUES(?,?,'operating:2:35','{}')").bind(runId,generation).run();
+ await db().prepare("INSERT INTO opportunity_evaluation_jobs(run_id,generation,input_revision,expected_revision,rubric_hash,phase) VALUES(?,?,0,0,'x','complete')").bind(runId+'-done','current').run();
+ await db().prepare("INSERT INTO opportunity_industry_distributions(run_id,generation,key,payload) VALUES(?,?,'operating:2:35','{}')").bind(runId+'-done','current').run();
  const seeded=Number((await db().prepare('SELECT COUNT(*) AS n FROM opportunity_peer_candidates WHERE run_id=?').bind(runId).first()).n),before=Number((await db().prepare('SELECT COUNT(*) AS n FROM opportunity_peer_candidates').first()).n),result=await maintainHistoricalStorage(25),after=Number((await db().prepare('SELECT COUNT(*) AS n FROM opportunity_peer_candidates').first()).n);
  assert.equal(seeded,2001);assert.equal(before-after,2000);assert(result.peerRowsPruned>=2000,'cleanup drains a multi-thousand bounded slice instead of ten rows per table');assert.equal(result.more,true);
- await db().prepare('DELETE FROM opportunity_peer_candidates WHERE run_id=?').bind(runId).run();await db().prepare('DELETE FROM opportunity_evaluation_jobs WHERE run_id=?').bind(runId).run();
+ const industry=sql=>Number(sqlite.prepare(sql).get().n);
+ assert.equal(industry(`SELECT COUNT(*) n FROM opportunity_industry_issuers WHERE run_id='${runId}'`),0);assert.equal(industry(`SELECT COUNT(*) n FROM opportunity_industry_distributions WHERE run_id='${runId}'`),0);
+ assert.equal(industry(`SELECT COUNT(*) n FROM opportunity_industry_distributions WHERE run_id='${runId}-done'`),1,'the published generation keeps its distributions');
+ for(const id of [runId,runId+'-done'])for(const table of ['opportunity_peer_candidates','opportunity_evaluation_jobs','opportunity_industry_distributions'])await db().prepare(`DELETE FROM ${table} WHERE run_id=?`).bind(id).run();
 });
 
 test('historical maintenance checkpoints archive keys and bounds terminal cache cleanup',async()=>{
@@ -1604,6 +1612,8 @@ test('old scans are removed only when enabled, in batches, and keep the last rec
   await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,stage,strategy_hash) VALUES(?,?,?,'complete',?,?,13,?)").bind(id,at,at,source,symbols.length,currentHash()).run();
   for(const symbol of symbols)await insertSnapshot(id,{...base,symbol}).run();
   await db().prepare("INSERT INTO opportunity_rankings(run_id,symbol,score,evaluation_hash,rank_position,rubric_hash) VALUES(?,?,1,'x',1,'x')").bind(id,symbols[0]).run();
+  await db().prepare("INSERT INTO opportunity_industry_distributions(run_id,generation,key,payload) VALUES(?,'g','operating:2:35','{}')").bind(id).run();
+  await db().prepare("INSERT INTO opportunity_industry_issuers(run_id,generation,cik,partition,payload) VALUES(?,'g',1,'operating:2:35','{}')").bind(id).run();
  };
  for(let day=0;day<7;day++)await add(`retain-${day}`,day,['KEEP-A','KEEP-B','KEEP-C']);
  await add('retain-old-week',20,['KEEP-A']);
@@ -1625,13 +1635,15 @@ test('old scans are removed only when enabled, in batches, and keep the last rec
   assert.deepEqual((await db().prepare('SELECT symbol FROM fundamental_snapshots WHERE run_id=?').bind('retain-old-week:ratings-v5').all()).results.map(row=>row.symbol),['GONE-STOCK']);
   assert.equal(await count('SELECT COUNT(*) AS n FROM snapshot_archives WHERE id=?',archivedId),0);
   assert.equal(await count('SELECT COUNT(*) AS n FROM opportunity_rankings WHERE run_id=?','retain-old-week:ratings-v5'),0);
+  for(const table of ['opportunity_industry_distributions','opportunity_industry_issuers'])assert.equal(await count(`SELECT COUNT(*) AS n FROM ${table} WHERE run_id=?`,'retain-old-week:ratings-v5'),0,`${table} goes with the pruned scan`);
+  assert.equal(await count('SELECT COUNT(*) AS n FROM opportunity_industry_distributions WHERE run_id=?','retain-0'),1,'a kept scan keeps its distributions');
   assert.equal((await db().prepare('SELECT status FROM strategy_runs WHERE id=?').bind('retain-old-week:ratings-v5').first()).status,'pruned');
   for(const id of ['retain-0','retain-6','retain-old-week','retain-backup'])assert(await count('SELECT COUNT(*) AS n FROM fundamental_snapshots WHERE run_id=?',id)>0,id);
   assert.deepEqual(await pruneOldScans(2),{prunedRows:0,more:false},'finished work is not repeated');
  }finally{
   if(previous===undefined)delete runtimeEnv.RADAR_SCAN_RETENTION;else runtimeEnv.RADAR_SCAN_RETENTION=previous;
   await db().prepare("UPDATE strategy_runs SET source=substr(source,15) WHERE source LIKE 'import-hidden:%'").run();
-  for(const id of runs)for(const table of ['opportunity_rankings','opportunity_rating_versions','fundamental_snapshots'])await db().prepare(`DELETE FROM ${table} WHERE run_id=?`).bind(id).run();
+  for(const id of runs)for(const table of ['opportunity_rankings','opportunity_rating_versions','fundamental_snapshots','opportunity_industry_distributions','opportunity_industry_issuers'])await db().prepare(`DELETE FROM ${table} WHERE run_id=?`).bind(id).run();
   await db().prepare("DELETE FROM strategy_runs WHERE id LIKE 'retain-%'").run();invalidateStateCache();
  }
  assert.equal(await count('SELECT COUNT(*) AS n FROM strategy_runs'),others);
