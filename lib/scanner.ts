@@ -611,14 +611,20 @@ export async function processScanBatch(runId: string) {
     const benchmarkRow=await latestScanHistory('SPY');
     if(benchmarkRow)benchmarkResearch=await cachedMarketHistory(benchmarkRow.payload);
     const outcomes:any[]=[];
-    for(let start=0;start<jobs.length&&(start===0||Date.now()-started<SEC_WAVE_BUDGET_MS);start+=OPPORTUNITY_PROVIDER_CONCURRENCY)outcomes.push(...await Promise.all(jobs.slice(start,start+OPPORTUNITY_PROVIDER_CONCURRENCY).map(async(job:any)=>{
+    // A pool, not waves: each of the workers takes the next issuer as soon as it
+    // is free, so one slow issuer no longer holds up the other seven. Issuers
+    // start in order and every started one finishes, so outcomes stay a prefix.
+    let nextJob=0;
+    const research=async(job:any)=>{
       const issuerTickers=job.company.tickers ?? [job.company.ticker];
       const missing=issuerTickers.filter((ticker:string)=>!bySymbol.has(ticker));
       const snapshots=issuerTickers.map((ticker:string)=>bySymbol.get(ticker)).filter(Boolean).map((row:any)=>JSON.parse(row.payload));
       if(missing.length||!snapshots.length)return {job,error:`durable scan snapshot is missing for ${missing.slice(0,4).join(', ')||job.company.ticker}`,retryable:false};
       try{return {job,snapshots,result:await enrichSnapshotsWithSecOpportunity(snapshots,{bySymbol:marketBySymbol,benchmark:benchmarkResearch})};}
       catch(error){return {job,snapshots,error:error instanceof Error?error.message:'SEC enrichment failed',retryable:true};}
-    })));
+    };
+    const worker=async()=>{while(nextJob<jobs.length&&(nextJob<OPPORTUNITY_PROVIDER_CONCURRENCY||Date.now()-started<SEC_WAVE_BUDGET_MS)){const index=nextJob++;outcomes[index]=await research(jobs[index]);}};
+    await Promise.all(Array.from({length:Math.min(OPPORTUNITY_PROVIDER_CONCURRENCY,jobs.length)},worker));
     // Issuers whose wave did not start wait for the next tick.
     if(retrying)remaining.unshift(...jobs.slice(outcomes.length));
     jobs=jobs.slice(0,outcomes.length);
