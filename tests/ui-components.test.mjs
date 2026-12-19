@@ -755,6 +755,7 @@ test('each listing shows its own data date, the run cutoff apart, and a calm not
  const [page,sheet,report,route,css]=await Promise.all(['app/page.tsx','app/company-sheet.tsx','app/scan-report.tsx','app/api/scan-report/route.ts','app/globals.css'].map(file=>readFile(path.join(root,file),'utf8')));
  const noteCss=css.match(/\.method-note\{[^}]*\}/)[0];assert.doesNotMatch(noteCss,/--red|--yellow|#/,'no alarm colours or raw hex');
  assert.match(page,/<PreviousMethodNote release=\{data\?\.release\}\/>/);assert.match(page,/<CompanySheet snapshot=\{selected\} release=\{data\?\.release\}/);assert.match(page,/حدّ التقييم <time dir="ltr">\{day\(s\.asOf\)\}/);
+ assert.match(page,/previousMethod\?'بيانات السوق المعروضة من الفحص السابق/,'the stale banner never claims the current model for a previous-method list');
  assert.equal(sheet.match(/<PreviousMethodNote release=\{release\}\/>/g)?.length,2,'both the card preview and the full file carry the note');
  assert.match(sheet,/لقطة البيانات <time dir="ltr">\{day\(snapshotDate\(s\)\)\}<\/time> · حدّ التقييم <time dir="ltr">\{day\(s\.asOf\)\}/);assert.match(sheet,/لقطة محفوظة · \{day\(snapshotDate\(s\)\)\}/);
  assert.match(report,/تاريخ اللقطة: <bdi dir="ltr">\{row\.acquiredAt\?\?row\.asOf\}<\/bdi> · حدّ التقييم: <bdi dir="ltr">\{row\.asOf\}/);
