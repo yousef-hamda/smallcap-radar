@@ -21,7 +21,8 @@ function completedRows(rows: DailyRow[], asOf: string): DailyRow[] {
   const unique = new Map<string, DailyRow>();
   for (const row of rows) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(row.date) || !Number.isFinite(Date.parse(row.date))
-      || Date.parse(`${row.date}T23:59:59.999Z`) > cutoff || !Number.isFinite(row.close) || row.close <= 0) continue;
+      // A close is final at 21:00 UTC, the rule shared with the price history.
+      || Date.parse(`${row.date}T21:00:00.000Z`) > cutoff || !Number.isFinite(row.close) || row.close <= 0) continue;
     if ([0, 6].includes(new Date(`${row.date}T00:00:00Z`).getUTCDay())) continue;
     unique.set(row.date, row);
   }
