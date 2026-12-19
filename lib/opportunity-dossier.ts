@@ -23,10 +23,13 @@ import {
 } from './opportunity-scoring';
 import { OPPORTUNITY_SPEC, type OpportunityFactorId, type OpportunityRiskTolerance } from './opportunity-spec';
 import { proxyOpportunityEvidence } from './opportunity-proxies';
+import { buildIndustryContext, type IndustryDistribution } from './industry-grades';
+import { industryObservation } from './opportunity-metrics';
+import { peerReplayCohort, type PeerObservation } from './opportunity-peers';
 
 /**
  * Normalized research inputs for the unified score. Each section is populated
- * by a source adapter or analyst review; absent sections use explicit deterministic model grades.
+ * by a source adapter or analyst review; absent sections use the sector model.
  * This is deliberately separate from the existing compact scan Snapshot.
  */
 export type OpportunityDossier = {
@@ -228,7 +231,7 @@ export function opportunityDossierFromSnapshot(snapshot: Snapshot): OpportunityD
 export function evaluateOpportunityDossier(
   snapshot: Snapshot,
   dossier: OpportunityDossier,
-  options: { horizonMonths?: number; riskTolerance?: OpportunityRiskTolerance } = {},
+  options: { horizonMonths?: number; riskTolerance?: OpportunityRiskTolerance; replayTrace?: boolean } = {},
 ): OpportunityEvaluation {
   if (Date.parse(snapshot.asOf) !== Date.parse(dossier.asOf)) {
     const result = evaluateOpportunity(snapshot, {}, options);
@@ -242,7 +245,7 @@ export function evaluateOpportunityDossier(
     };
   }
   const dossierEvidence = scoreOpportunityDossier(dossier, options.horizonMonths);
-  const proxyEvidence = proxyOpportunityEvidence(snapshot, requestedHorizon(options.horizonMonths));
+  const proxyEvidence = proxyOpportunityEvidence(snapshot, requestedHorizon(options.horizonMonths), { replayTrace: options.replayTrace === true });
   const evidence = { ...dossierEvidence };
   for (const [factor, candidate] of Object.entries(proxyEvidence) as Array<[OpportunityFactorId, OpportunityEvidence]>) {
     const existing = evidence[factor];
@@ -302,4 +305,14 @@ export function currentOpportunityEvaluation(
     return saved as OpportunityEvaluation;
   }
   return evaluateOpportunityDossier(snapshot, dossier ?? opportunityDossierFromSnapshot(snapshot));
+}
+
+/** Rebuild a saved rating together with its full audit trace. The industry
+ * position is part of the snapshot, so no other company is needed; pass the
+ * run's distributions to prove that position as well. `observations` are the
+ * gross-margin peers kept for the older peer view and do not affect the grade. */
+export function replayOpportunityEvaluation(snapshot: Snapshot, observations: PeerObservation[] = [], distributions?: readonly IndustryDistribution[]): OpportunityEvaluation {
+  const rebuilt = distributions ? { ...snapshot, industryContext: buildIndustryContext(industryObservation(snapshot), distributions) } : snapshot;
+  return evaluateOpportunityDossier({ ...rebuilt, ...(observations.length ? { peerReplayCandidates: peerReplayCohort(snapshot, observations) } : {}) },
+    opportunityDossierFromSnapshot(rebuilt), { replayTrace: true });
 }

@@ -1,9 +1,12 @@
 import {completeDirectoryFiles,readCompleteDirectory,saveCompleteDirectory,previouslyTrackedCompanies} from './directory-cache';
 import {readSecArtifact,recordSecArtifact,secArtifactCik} from './sec-artifact-cache';
-import {persistFilingDocument} from './filing-observations';
+import {persistFilingDocument,parseFilingObservations,FILING_PARSER_VERSION} from './filing-observations';
+import {env as workerEnv} from 'cloudflare:workers';
+import {factsPredateFiling,readSecBulk,secBulkCopy} from './sec-bulk-client';
+import {persistSecFinancialSource,secFinancialSourceCapacityAvailable,SEC_FINANCIAL_SOURCE_MAX_BYTES} from './sec-filing-sources';
 import { reserveProviderRequest } from './provider-quota';
 import type { Snapshot, Provenance, InsiderPurchase, SecFilingResearch } from './engine';
-import { completedSessionQuote, ma30Weeks, reviewShareSplits } from './research';
+import { completedSessionQuote, ma30Weeks, reviewShareSplits, scanEvidenceAsOf } from './research';
 import { observations, latestInstant, trailingAnnual, provenance, REVENUE_TAGS } from './sec';
 import bundledUniverse from './universe.generated.json';
 import quickCache from './quick-cache.generated.json';
@@ -15,17 +18,33 @@ import type {DirectoryCompany} from './directory';
 import { translateSnapshotContent } from './translation';
 import { applyFinancingRisk } from './financing-risk';
 import { derivedEvidence } from './evidence';
-import { buildSecEarningsQualityAssessment, buildSecFinancialStrengthInputs, classifySecCompanyFacts, classifySecIssuerModel } from './sec-opportunity';
+import { applySecModelResearch, secIndustryEvidence, type SplitEventHistory, buildSecEarningsQualityAssessment, buildSecFinancialStrengthInputs, classifySecCompanyFacts, classifySecIssuerModel } from './sec-opportunity';
 import { buildTechnicalTimingResearch } from './opportunity-market';
 import { secUserAgent } from './sec-user-agent';
 import {alignSnapshotFinancials} from './financial-integrity';
 import { convertEarningsPeriodsToUsd, convertFinancialMetricsToUsd, fetchEcbDailySeries, type EcbDailySeries } from './ecb-fx';
+import { nasdaqCompanyDescription } from './company-description';
 
 export type Company = { cik: number; name: string; ticker: string; exchange: string; securityType?:import('./directory').ListedSecurityType; securityName?:string; listingStatus?:'current'|'not-confirmed-current'; directoryUrl?:string; directoryAvailableAt?:string; price?: number; dailyChange?: number; intradayChange?: number; marketCap?: number; volume?: number; averageVolume10d?: number; return52w?: number; low52w?: number; high52w?: number; ma50d?: number; ma200d?: number; sector?: string; industry?: string; quoteSource?: string; quoteAvailableAt?: string; priceSource?:string; priceAvailableAt?:string; priceUrl?:string; marketCapSource?:string; marketCapAvailableAt?:string; marketCapUrl?:string };
 type NasdaqRow = { symbol: string; name?: string; lastsale?: string; marketCap?: string; volume?: string; sector?: string; industry?: string };
 type CachedQuick = { history: NonNullable<Snapshot['history']>; financials: Record<string, number>; provenance: Record<string, Provenance>; issues: string[] };
 type MarketBar = NonNullable<Snapshot['history']>[number];
-export type HistoricalResult = { url:string; history:MarketBar[]; splits:{date:string;factor:number}[]|null; source:string; retrievedAt:string; availableAt:string; meta?:any };
+/** Invalid OHLC fields are discarded while an independently valid close remains usable. */
+export function sanitizeHistoricalBar(bar: MarketBar): MarketBar {
+  const optionalPositive = (value: unknown) => value == null || (typeof value === 'number' && Number.isFinite(value) && value > 0);
+  const volumeValid = bar.volume == null || (Number.isFinite(bar.volume) && bar.volume >= 0);
+  const pricesValid = optionalPositive(bar.open) && optionalPositive(bar.high) && optionalPositive(bar.low);
+  const consistent = pricesValid
+    && (bar.high == null || bar.high >= Math.max(bar.close, bar.open ?? bar.close, bar.low ?? bar.close))
+    && (bar.low == null || bar.low <= Math.min(bar.close, bar.open ?? bar.close, bar.high ?? bar.close));
+  if (!consistent) return { ...bar, open: undefined, high: undefined, low: undefined, volume: volumeValid ? bar.volume : undefined };
+  return { ...bar, volume: volumeValid ? bar.volume : undefined };
+}
+export type HistoricalResult = { url:string; history:MarketBar[]; splits:{date:string;factor:number}[]|null; source:string; retrievedAt:string; availableAt:string; meta?:any; splitReviewCoverageStart?:string; requestedLookbackDays?:number; fullFetchedAt?:string };
+export class HistoricalSessionsUnavailableError extends Error {
+  readonly retryable=false;
+  constructor(symbol:string){super(`${symbol}: no historical sessions returned by Yahoo, Cboe or Nasdaq`);this.name='HistoricalSessionsUnavailableError';}
+}
 
 export const NASDAQ_SCREENER = 'https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=10000&download=true';
 const NASDAQ_LISTED='https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt';
@@ -216,6 +235,27 @@ export async function fetchJson(url: string, timeoutMs = 8_000, ttlMs = 30_000, 
   try { return await request; } finally { inflight.delete(url); }
 }
 
+/** Scan reads of SEC companyfacts and submissions: the nightly bulk copy when
+ * it is valid, otherwise the live request. */
+export async function fetchSecJson(url:string,timeoutMs=8_000,ttlMs=6*60*60_000,attempts=3){
+  return await readSecBulk(url)??fetchJson(url,timeoutMs,ttlMs,attempts);
+}
+
+/** An archived copy of an immutable EDGAR document, verified by its hash.
+ * EDGAR does not change a filed accession, so a scan need not download it
+ * again; most Form 4 and 8-K documents of a scan were archived by earlier ones. */
+async function archivedFilingDocument(accession:string,url:string):Promise<{body:string;retrievedAt:string;contentHash:string}|null>{
+  try{
+    const database=(workerEnv as any)?.DB;if(!database)return null;
+    const rows=(await database.prepare('SELECT content_hash,retrieved_at,encoding,body FROM filing_documents WHERE accession=? AND url=?').bind(accession,url).all()).results as any[];
+    if(rows.length!==1||rows[0].encoding!=='gzip')return null;
+    const bytes=rows[0].body instanceof Uint8Array?rows[0].body:new Uint8Array(rows[0].body);
+    const body=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
+    const digest=[...new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(body)))].map(value=>value.toString(16).padStart(2,'0')).join('');
+    return digest===rows[0].content_hash?{body,retrievedAt:String(rows[0].retrieved_at),contentHash:digest}:null;
+  }catch{return null;}
+}
+
 function quotePatch(row?: NasdaqRow) {
   if (!row) return {};
   const price = numeric(row.lastsale), marketCap = numeric(row.marketCap), volume = numeric(row.volume);
@@ -277,12 +317,15 @@ async function loadYahooAuth() {
 export const yahooSymbol = (symbol: string) => symbol.trim().toUpperCase().replaceAll('.', '-');
 
 async function yahooChartPayload(symbol:string,query:string,timeoutMs=3_000){
- let last:unknown;
+ let last:unknown,notFound=0;
  for(const host of YAHOO_HOSTS){
   const url=`https://${host}/v8/finance/chart/${encodeURIComponent(yahooSymbol(symbol))}?${query}`;
   try{return {payload:await fetchJson(url,timeoutMs,86_400_000,1),url};}
-  catch(error){last=error;recordProviderIssue(`${symbol}: Yahoo chart ${host} failed: ${error instanceof Error?error.message:'provider request failed'}`);}
+  catch(error){last=error;if(error instanceof Error&&/\bHTTP 404\b/.test(error.message))notFound++;recordProviderIssue(`${symbol}: Yahoo chart ${host} failed: ${error instanceof Error?error.message:'provider request failed'}`);}
  }
+ if(notFound===YAHOO_HOSTS.length)throw new HistoricalSessionsUnavailableError(symbol);
+ // A 404 from the second host must not hide a timeout or 5xx from the first.
+ if(notFound&&last instanceof Error&&/\bHTTP 404\b/.test(last.message))throw Error(`${symbol}: Yahoo chart hosts returned mixed no-data and transient failures`);
  throw last instanceof Error?last:Error(`${symbol}: Yahoo chart unavailable`);
 }
 
@@ -300,30 +343,47 @@ async function yahooCompanyProfile(symbol: string) {
   }
 }
 
+/** Profile-only narrative enrichment. It never changes the dated rating
+ * snapshot or creates numeric scoring evidence. */
+export async function observedNasdaqCompanyDescription(symbol:string,now=new Date().toISOString()):Promise<{description:string;source:Provenance}|null> {
+  const url=`https://api.nasdaq.com/api/company/${encodeURIComponent(symbol)}/company-profile`;
+  try {
+    const description=nasdaqCompanyDescription(await fetchJson(url,5_000,6*60*60_000,1));
+    if(!description)return null;
+    return {description,source:{source:'Nasdaq company profile',url,periodEnd:now.slice(0,10),availableAt:now,retrievedAt:now,confidence:'medium',rightsStatus:'unknown',tag:'CompanyDescription.value'}};
+  }catch(error){recordProviderIssue(`Nasdaq company profile ${symbol}: ${error instanceof Error?error.message:'provider request failed'}`);return null;}
+}
+
 async function enrichWithYahooProfile(snapshot: Snapshot, symbol: string, now: string, profilePromise?:ReturnType<typeof yahooCompanyProfile>) {
   const profile = await (profilePromise??yahooCompanyProfile(symbol));
   const asset = profile?.assetProfile;
-  if (asset?.longBusinessSummary) snapshot.description = asset.longBusinessSummary;
-  if (typeof asset?.website === 'string' && /^https:\/\//i.test(asset.website)) snapshot.website = asset.website;
-  if (asset?.sector) snapshot.sector = asset.sector;
-  if (asset?.industry) snapshot.industry = asset.industry;
-  if (Number.isFinite(asset?.fullTimeEmployees)) snapshot.employees = asset.fullTimeEmployees;
+  const profileFields = new Set<string>();
+  if (asset?.longBusinessSummary) { snapshot.description = asset.longBusinessSummary; profileFields.add('description'); }
+  if (typeof asset?.website === 'string' && /^https:\/\//i.test(asset.website)) { snapshot.website = asset.website; profileFields.add('website'); }
+  if (asset?.sector) { snapshot.sector = asset.sector; profileFields.add('sector'); }
+  if (asset?.industry) { snapshot.industry = asset.industry; profileFields.add('industry'); }
+  if (Number.isFinite(asset?.fullTimeEmployees)) { snapshot.employees = asset.fullTimeEmployees; profileFields.add('employees'); }
   const financialData = profile?.financialData;
   const profileTarget = financialData?.targetMeanPrice?.raw;
-  if (Number.isFinite(profileTarget)) { snapshot.targetMean = profileTarget; snapshot.analystTarget = profileTarget; snapshot.provenance.analystTarget = { source: 'Yahoo Finance quoteSummary financialData', url: `https://finance.yahoo.com/quote/${encodeURIComponent(symbol)}/analysis`, periodEnd: now.slice(0, 10), availableAt: now, retrievedAt: now, currency: 'USD', confidence: 'medium' }; }
+  if (Number.isFinite(profileTarget)) { snapshot.targetMean = profileTarget; profileFields.add('targetMean'); snapshot.analystTarget = profileTarget; snapshot.provenance.analystTarget = { source: 'Yahoo Finance quoteSummary financialData', url: `https://finance.yahoo.com/quote/${encodeURIComponent(symbol)}/analysis`, periodEnd: now.slice(0, 10), availableAt: now, retrievedAt: now, currency: 'USD', confidence: 'medium' }; }
   for (const [field, key] of [['targetLow','targetLowPrice'],['targetHigh','targetHighPrice'],['analystCount','numberOfAnalystOpinions']] as const) {
     const value = profile?.financialData?.[key]?.raw;
-    if (Number.isFinite(value)) (snapshot as any)[field] = value;
+    if (Number.isFinite(value)) { (snapshot as any)[field] = value; profileFields.add(field); }
   }
   const earningsHistory = (profile?.earningsHistory?.history ?? []).filter((row:any) => row?.quarter?.fmt || row?.quarter?.raw).slice(-6);
   snapshot.surprises = earningsHistory.map((row:any) => ({ quarter: row.quarter?.fmt || String(row.quarter?.raw || '').slice(0,10), surprisePct: row.surprisePercent?.raw == null ? null : row.surprisePercent.raw * 100, actual: row.epsActual?.raw, estimate: row.epsEstimate?.raw }));
+  if(earningsHistory.length)profileFields.add('surprises');
   const next = profile?.calendarEvents?.earnings?.earningsDate?.[0]?.fmt;
-  if (next) snapshot.nextEarnings = next;
+  if (next) { snapshot.nextEarnings = next; profileFields.add('nextEarnings'); }
   const latestEarnings = earningsHistory.at(-1)?.quarter?.fmt;
-  if (latestEarnings) snapshot.lastEarnings = latestEarnings;
+  if (latestEarnings) { snapshot.lastEarnings = latestEarnings; profileFields.add('lastEarnings'); }
   if (snapshot.surprises?.length) { const latest = snapshot.surprises.at(-1)?.surprisePct; snapshot.lastEarningsStatus = latest == null ? 'غير معروف' : latest >= 0 ? 'إيجابي' : 'سلبي'; }
   const profileEvidence:Provenance={source:'Yahoo Finance quoteSummary',url:`https://finance.yahoo.com/quote/${encodeURIComponent(symbol)}/`,periodEnd:now.slice(0,10),availableAt:now,retrievedAt:now,confidence:'medium'};
-  for(const key of ['description','website','sector','industry','employees','targetMean','targetLow','targetHigh','analystCount','nextEarnings','lastEarnings','surprises'] as const)if(snapshot[key]!=null&&profile)snapshot.provenance[key]={...profileEvidence,tag:key};
+  for(const key of ['description','website','sector','industry','employees','targetMean','targetLow','targetHigh','analystCount','nextEarnings','lastEarnings','surprises'] as const)if(profileFields.has(key))snapshot.provenance[key]={...profileEvidence,tag:key};
+  if(!profileFields.has('description')){
+    const observed=await observedNasdaqCompanyDescription(symbol,now);
+    if(observed){snapshot.description=observed.description;snapshot.provenance.description=observed.source;}
+  }
   return snapshot;
 }
 
@@ -390,7 +450,13 @@ export async function yahooBulkQuotes(companies: Company[]): Promise<Company[]> 
   }
 }
 
-function isoDate(date: string) { const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(date); return match ? `${match[3]}-${match[1]}-${match[2]}` : '' }
+function isoDate(date: string) {
+ const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(date);
+ if(!match)return '';
+ const value=`${match[3]}-${match[1]}-${match[2]}`;
+ const parsed=new Date(`${value}T00:00:00Z`);
+ return Number.isFinite(parsed.getTime())&&parsed.toISOString().slice(0,10)===value?value:'';
+}
 function dateOffset(iso: string, days: number) { const date = new Date(iso); date.setUTCDate(date.getUTCDate() + days); return date.toISOString().slice(0, 10) }
 function applyBundledFundamentals(snapshot:Snapshot,cik:number,now:string){
  const facts=(bundledFrames as any).fundamentals?.[String(cik)];
@@ -515,6 +581,12 @@ export async function fetchSec8KItemIndex(payload:any,cik:number,asOf:string,ret
  for(const filing of selected){
   const remaining=deadline-Date.now();if(remaining<=0){failedDocuments+=selected.length-items.length-failedDocuments-truncatedDocuments;break;}
   try{
+   const saved=await archivedFilingDocument(filing.accession,filing.url);
+   if(saved&&/<(?:html|document|ix:[a-z]+)/i.test(saved.body)){
+    fetchedDocuments++;totalBytes+=new TextEncoder().encode(saved.body).byteLength;
+    items.push({accession:filing.accession,filed:filing.filed,form:'8-K',url:filing.url,referencedItemNumbers:parseSec8KItemReferences(saved.body),contentHash:saved.contentHash,parserVersion:FILING_PARSER_VERSION,observations:parseFilingObservations(saved.body,asOf)});
+    continue;
+   }
    const response=await providerFetch(filing.url,{headers:{...requestHeaders(filing.url),Accept:'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'},signal:AbortSignal.timeout(Math.min(5_000,remaining))});
    if(!response.ok){failedDocuments++;recordProviderIssue(`SEC 8-K ${filing.accession}: HTTP ${response.status}`);continue;}
    const body=await readLimitedText(response,FORM_8K_DOCUMENT_BYTES,FORM_8K_TOTAL_BYTES-totalBytes);
@@ -535,6 +607,45 @@ export async function fetchSec8KItemIndex(payload:any,cik:number,asOf:string,ret
  return {providerStatus,selectedDocuments:selected.length,fetchedDocuments,failedDocuments,truncatedDocuments,items,limitations};
 }
 
+/** On-demand copies of the newest annual and interim primary documents for
+ * later human capitalization review. Acquisition alone never changes a score. */
+type FinancialSourceIndex=NonNullable<SecFilingResearch['financialSourceIndex']>;
+export async function fetchSecFinancialFilingSources(payload:any,cik:number,asOf:string):Promise<FinancialSourceIndex>{
+ const empty=(providerStatus:FinancialSourceIndex['providerStatus'],limitations:string[]):FinancialSourceIndex=>({providerStatus,selectedDocuments:0,fetchedDocuments:0,failedDocuments:0,truncatedDocuments:0,items:[],limitations});
+ const now=new Date().toISOString();
+ if(!Number.isSafeInteger(cik)||cik<=0||!validSecDate(asOf.slice(0,10))||Date.parse(asOf)>Date.parse(now)+60_000)return empty('unavailable',['Invalid issuer or as-of time; SEC report source acquisition was skipped.']);
+ if(!secUserAgent())return empty('unavailable',['SEC report source acquisition requires a configured reachable contact identity.']);
+ if(!payload||Number(payload.cik)!==cik||!Array.isArray(payload?.filings?.recent?.form))return empty('unavailable',['SEC submissions identity or recent filing index is unavailable.']);
+ if(!await secFinancialSourceCapacityAvailable())return empty('paused',['SEC report source archive is paused until measured physical storage has at least 512 MiB free.']);
+ const index=parseSecFilingIndex(payload,cik,asOf,100,now);
+ const annual=new Set(['10-K','10-K/A','20-F','20-F/A','40-F','40-F/A']);
+ const quarterly=new Set(['10-Q','10-Q/A']);
+ const selected=[index.items.find(item=>annual.has(item.form)),index.items.find(item=>quarterly.has(item.form))].filter((item):item is NonNullable<typeof item>=>!!item);
+ if(!selected.length)return empty('empty',['No annual or quarterly primary document was present in the bounded recent SEC submission index.']);
+ const items:FinancialSourceIndex['items']=[];let failedDocuments=0,truncatedDocuments=0,totalBytes=0;
+ const deadline=Date.now()+8_000;
+ for(const filing of selected){
+  const remaining=deadline-Date.now();
+  if(remaining<=0){failedDocuments+=selected.length-items.length-failedDocuments-truncatedDocuments;break;}
+  try{
+   const response=await providerFetch(filing.url,{headers:{...requestHeaders(filing.url),Accept:'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8'},signal:AbortSignal.timeout(Math.min(5_000,remaining))});
+   if(!response.ok){failedDocuments++;recordProviderIssue(`SEC report ${filing.accession}: HTTP ${response.status}`);continue;}
+   const body=await readLimitedText(response,SEC_FINANCIAL_SOURCE_MAX_BYTES,2*SEC_FINANCIAL_SOURCE_MAX_BYTES-totalBytes);
+   if(body.truncated){truncatedDocuments++;continue;}
+   const archived=await persistSecFinancialSource({cik,accession:filing.accession,form:filing.form as FinancialSourceIndex['items'][number]['form'],url:filing.url,filed:filing.filed,retrievedAt:new Date().toISOString(),body:body.text});
+   totalBytes+=body.bytes;items.push(archived);
+  }catch(error){failedDocuments++;recordProviderIssue(`SEC report ${filing.accession}: ${error instanceof Error?error.message:'source capture failed'}`);}
+ }
+ const unattempted=Math.max(0,selected.length-items.length-failedDocuments-truncatedDocuments);
+ failedDocuments+=unattempted;
+ const limitations=['Captured primary documents are source copies only. Economic common share classes, diluted shares, amendments, exhibits, and market capitalization still require an explicit filing-level review. No score or valuation credit is granted.',...(index.limitations)];
+ if(!annual.has(selected[0]?.form??''))limitations.push('No annual report was selected from the recent submissions index.');
+ if(!selected.some(item=>quarterly.has(item.form)))limitations.push('No quarterly report was selected from the recent submissions index; foreign interim reports are not assumed equivalent to 10-Q.');
+ if(failedDocuments)limitations.push(`${failedDocuments} selected report(s) failed or were not attempted within the 8-second request budget; acquisition can be retried.`);
+ if(truncatedDocuments)limitations.push(`${truncatedDocuments} selected report(s) exceeded the ${SEC_FINANCIAL_SOURCE_MAX_BYTES}-byte complete-document cap and were not archived.`);
+ return {providerStatus:items.length===2&&failedDocuments===0&&truncatedDocuments===0?'retrieved':'partial',selectedDocuments:selected.length,fetchedDocuments:items.length,failedDocuments,truncatedDocuments,items,limitations};
+}
+
 /** Convert the official SEC submissions index into dated filing items when a
  * third-party news feed is empty. Filing metadata is not presented as news
  * sentiment; it is a sourced company event that keeps the profile useful. */
@@ -551,12 +662,16 @@ export function parseYahooDaily(payload:any,asOf=new Date().toISOString()){
  const bars=new Map<string,NonNullable<Snapshot['history']>[number]>();
  for(let index=0;index<timestamps.length;index++){
   const timestamp=timestamps[index];
-  if(!Number.isFinite(timestamp)||timestamp*1000>cutoff)continue;
-  const date=new Date(timestamp*1000).toISOString().slice(0,10);
+  const milliseconds=timestamp*1000;
+  if(!Number.isFinite(timestamp)||!Number.isFinite(milliseconds)||Math.abs(milliseconds)>8.64e15||milliseconds>cutoff)continue;
+  const date=new Date(milliseconds).toISOString().slice(0,10);
   // Daily quote OHLC is split-adjusted. adjclose additionally adjusts cash
   // dividends and must not be mixed with the current price/52-week range.
   const close=numeric(quote.close?.[index]);
-  if(close==null||close<=0||Date.parse(`${date}T23:59:59Z`)>cutoff)continue;
+  // A session's close is final at 21:00 UTC (16:00 New York in winter, an hour
+  // after the close in summer), the same rule as cleanHistory and the bulk quote.
+  // Waiting for 23:59 UTC dropped the day's close from every evening scan.
+  if(close==null||close<=0||Date.parse(`${date}T21:00:00Z`)>cutoff)continue;
   const priceValue=(field:string)=>{const n=numeric(quote[field]?.[index]);return n!=null&&n>0?n:undefined};
   const volume=numeric(quote.volume?.[index]);
   let open=priceValue('open'),high=priceValue('high'),low=priceValue('low');
@@ -572,9 +687,11 @@ export function parseYahooDaily(payload:any,asOf=new Date().toISOString()){
   const numerator=numeric(event.numerator),denominator=numeric(event.denominator);
   const ratioParts=String(event.splitRatio??'').split(':').map(Number);
   const factor=numerator!=null&&denominator!=null?numerator/denominator:ratioParts.length===2?ratioParts[0]/ratioParts[1]:NaN;
-  if(!Number.isFinite(event.date)||!Number.isFinite(factor)||factor<=0){validEvents=false;continue;}
-  const date=new Date(event.date*1000).toISOString().slice(0,10);
-  if(Date.parse(`${date}T23:59:59Z`)>cutoff)continue;
+  const milliseconds=event.date*1000;
+  if(!Number.isFinite(event.date)||!Number.isFinite(milliseconds)||Math.abs(milliseconds)>8.64e15||!Number.isFinite(factor)||factor<=0){validEvents=false;continue;}
+  const date=new Date(milliseconds).toISOString().slice(0,10);
+  // Same 21:00 UTC rule as the bars: a bar kept for this date is already split-adjusted.
+  if(Date.parse(`${date}T21:00:00Z`)>cutoff)continue;
   splits.push({date,factor});
  }
  return {history,splits:validEvents?splits.sort((a,b)=>a.date.localeCompare(b.date)):null};
@@ -582,7 +699,13 @@ export function parseYahooDaily(payload:any,asOf=new Date().toISOString()){
 
 export function parseCboeDaily(payload:any,from:string,to:string):MarketBar[]{
  const rows:Array<{date:string;close:number|null;open?:number;high?:number;low?:number;volume?:number}>=(Array.isArray(payload?.data)?payload.data:[]).map((row:any)=>({date:String(row.date??''),close:numeric(row.close),open:numeric(row.open)??undefined,high:numeric(row.high)??undefined,low:numeric(row.low)??undefined,volume:numeric(row.volume)??undefined}));
- return rows.filter((row):row is {date:string;close:number;open?:number;high?:number;low?:number;volume?:number}=>/^\d{4}-\d{2}-\d{2}$/.test(row.date)&&row.date>=from&&row.date<=to&&row.close!=null&&row.close>0).sort((a,b)=>a.date.localeCompare(b.date));
+ const validDate=(value:string)=>/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(Date.parse(`${value}T00:00:00Z`))&&new Date(`${value}T00:00:00Z`).toISOString().slice(0,10)===value;
+ return rows.filter((row):row is {date:string;close:number;open?:number;high?:number;low?:number;volume?:number}=>validDate(row.date)&&row.date>=from&&row.date<=to&&row.close!=null&&row.close>0).map(sanitizeHistoricalBar).sort((a,b)=>a.date.localeCompare(b.date));
+}
+
+export function parseNasdaqDaily(payload:any,from:string,to:string):MarketBar[]{
+ const rows=(payload?.data?.tradesTable?.rows??[]).map((row:any)=>({date:isoDate(String(row.date??'')),close:numeric(row.close),open:numeric(row.open)??undefined,high:numeric(row.high)??undefined,low:numeric(row.low)??undefined,volume:numeric(row.volume)??undefined}));
+ return rows.filter((row:any)=>row.date&&row.date>=from&&row.date<=to&&row.close!=null&&row.close>0).map(sanitizeHistoricalBar).sort((a:any,b:any)=>a.date.localeCompare(b.date)) as MarketBar[];
 }
 
 export async function historicalMarketData(symbol: string, asOf = new Date().toISOString(), days = 1900):Promise<HistoricalResult> {
@@ -590,31 +713,43 @@ export async function historicalMarketData(symbol: string, asOf = new Date().toI
   const to = asOf.slice(0, 10), from = dateOffset(asOf, -days);
   const period1=Math.floor(Date.parse(`${from}T00:00:00Z`)/1000),period2=Math.floor(Date.parse(`${to}T00:00:00Z`)/1000)+86400;
   const yahooQuery=`period1=${period1}&period2=${period2}&interval=1d&events=div%2Csplits&includeAdjustedClose=true`;
+  let yahooNotFound=false,cboeNotFound=false;
   try{
    const result=await yahooChartPayload(symbol,yahooQuery),parsed=parseYahooDaily(result.payload,asOf);
    if(parsed.history.length){
     const retrievedAt=new Date().toISOString(),lastDate=parsed.history.at(-1)!.date;
     return {url:result.url,...parsed,meta:result.payload?.chart?.result?.[0]?.meta,source:'Yahoo Finance chart API · split-adjusted daily history and split events',retrievedAt,availableAt:`${lastDate}T21:00:00.000Z`};
    }
-  }catch(error){recordProviderIssue(`${symbol}: Yahoo daily history unavailable: ${error instanceof Error?error.message:String(error)}; trying Nasdaq`);}
+  }catch(error){yahooNotFound=error instanceof HistoricalSessionsUnavailableError;recordProviderIssue(`${symbol}: Yahoo daily history unavailable: ${error instanceof Error?error.message:String(error)}; trying Cboe`);}
   const cboeUrl=`${CBOE_BASE}/charts/historical/${encodeURIComponent(symbol.toUpperCase())}.json`;
   try {
    const payload=await fetchJson(cboeUrl,5_000,86_400_000,2) as {data?:Array<Record<string,unknown>>};
    const history=parseCboeDaily(payload,from,to);
    if(history.length){const retrievedAt=new Date().toISOString();return {url:cboeUrl,history,splits:null,source:'Cboe delayed historical API · independent no-key fallback',retrievedAt,availableAt:`${history.at(-1)!.date}T21:00:00.000Z`};}
    throw Error('Cboe returned no usable sessions');
-  } catch(error) { recordProviderIssue(`${symbol}: Cboe historical unavailable: ${error instanceof Error?error.message:'provider request failed'}; trying Nasdaq`); }
+  } catch(error) { cboeNotFound=error instanceof Error&&/\bHTTP 404\b/.test(error.message);recordProviderIssue(`${symbol}: Cboe historical unavailable: ${error instanceof Error?error.message:'provider request failed'}; trying Nasdaq`); }
   const url = `https://api.nasdaq.com/api/quote/${encodeURIComponent(symbol)}/historical?assetclass=stocks&fromdate=${from}&todate=${to}&limit=5000`;
   let payload: { data?: { tradesTable?: { rows?: Array<Record<string, string>> } } };
   try { payload = await fetchJson(url,3000,300_000,1) as typeof payload; }
   catch(error) {
-   if(!cached?.history?.length)throw error;
+   const nasdaqNoData=error instanceof Error&&/\bHTTP 404\b/.test(error.message);
+   if(!cached?.history?.length){if(yahooNotFound&&cboeNotFound&&nasdaqNoData)throw new HistoricalSessionsUnavailableError(symbol);throw error;}
    recordProviderIssue(`${symbol}: historical API unavailable; dated bundled history fallback`);
-   return {url,history:cached.history.filter(row=>row.date>=from&&row.date<=to),splits:null,source:'Nasdaq historical · bundled dated fallback',retrievedAt:quickCache.generatedAt,availableAt:quickCache.generatedAt};
+   const history=cached.history.filter(row=>row.date>=from&&row.date<=to);
+   if(!history.length){if(yahooNotFound&&cboeNotFound&&nasdaqNoData)throw new HistoricalSessionsUnavailableError(symbol);throw Error(`${symbol}: provider history unavailable and dated bundled fallback has no sessions in the requested range`);}
+   return {url,history,splits:null,source:'Nasdaq historical · bundled dated fallback',retrievedAt:quickCache.generatedAt,availableAt:quickCache.generatedAt};
   }
-  const history = (payload.data?.tradesTable?.rows ?? []).map((row) => ({ date: isoDate(row.date), close: numeric(row.close), open: numeric(row.open), high: numeric(row.high), low: numeric(row.low), volume: numeric(row.volume) }))
-    .filter((row) => row.date && row.date<=to && row.date>=from && row.close != null && row.close > 0 && row.low != null && row.low > 0).sort((a, b) => a.date.localeCompare(b.date));
-  if(!history.length)throw Error(`${symbol}: no historical sessions returned`);
+  const history=parseNasdaqDaily(payload,from,to);
+  if(!history.length){
+   if(cached?.history?.length){
+    const fallback=cached.history.filter(row=>row.date>=from&&row.date<=to&&Number.isFinite(Date.parse(`${row.date}T00:00:00Z`))&&new Date(`${row.date}T00:00:00Z`).toISOString().slice(0,10)===row.date&&Number.isFinite(row.close)&&row.close>0);
+    if(fallback.length){recordProviderIssue(`${symbol}: Nasdaq returned no usable sessions; using dated bundled history fallback`);return {url,history:fallback,splits:null,source:'Nasdaq historical · bundled dated fallback after empty response',retrievedAt:quickCache.generatedAt,availableAt:quickCache.generatedAt};}
+   }
+   // Yahoo reports an unknown symbol and Nasdaq answered with no sessions: asking
+   // again within this scan cannot help.
+   if(yahooNotFound)throw new HistoricalSessionsUnavailableError(symbol);
+   throw Error(`${symbol}: no historical sessions returned; successful empty responses may reflect temporary upstream or schema failures`);
+  }
   return { url, history:history as MarketBar[], splits:null,source:'Nasdaq historical API · corporate actions unavailable',retrievedAt:new Date().toISOString(),availableAt:`${history.at(-1)!.date}T21:00:00.000Z` };
 }
 
@@ -639,6 +774,7 @@ export async function fetchInsiderPurchases(cik: number,asOf:string,submissionsI
     // single company file open for more than a minute.
     let fetchedForm4Count=0,failedForm4Count=0,reviewedForm4Count=0,invalidForm4Count=0,unattemptedForm4Count=0;
     const httpStatusCounts:Record<string,number>={};
+    const archivedAt=new Map<string,string>();
     const deadline=Date.now()+INSIDER_FORM4_MAX_DURATION_MS;
     for (let offset=0;offset<filings.length;offset+=4) {
       if(Date.now()>=deadline){unattemptedForm4Count=filings.length-offset;break;}
@@ -649,7 +785,9 @@ export async function fetchInsiderPurchases(cik: number,asOf:string,submissionsI
       const url = `https://www.sec.gov/Archives/edgar/data/${cik}/${accessionPath}/${rawDocument}`;
       let responseStatus:number|undefined;
       const remaining=Math.max(1,deadline-Date.now());
-      const xml = await providerFetch(url, { headers: requestHeaders(url), signal: AbortSignal.timeout(Math.min(8_000,remaining)) }).then(async response => {responseStatus=response.status;if(!response.ok)return '';return (await readLimitedText(response,512_000,512_000)).text;}).catch(() => '');
+      const saved=await archivedFilingDocument(filing.accession,url);
+      if(saved)archivedAt.set(url,saved.retrievedAt);
+      const xml = saved ? saved.body : await providerFetch(url, { headers: requestHeaders(url), signal: AbortSignal.timeout(Math.min(8_000,remaining)) }).then(async response => {responseStatus=response.status;if(!response.ok)return '';return (await readLimitedText(response,512_000,512_000)).text;}).catch(() => '');
       if (!xml) {failedForm4Count++;if(responseStatus!=null)httpStatusCounts[String(responseStatus)]=(httpStatusCounts[String(responseStatus)]??0)+1;recordProviderIssue(`SEC Form 4 ${filing.accession}: ${responseStatus==null?'network failure':`HTTP ${responseStatus}`}`);return;}
       fetchedForm4Count++;
       if(!/<ownershipDocument(?:\s|>)/i.test(xml)||!/<\/ownershipDocument\s*>/i.test(xml)||!/<issuer(?:\s|>)/i.test(xml)||!/<reportingOwner(?:\s|>)/i.test(xml)){
@@ -657,7 +795,7 @@ export async function fetchInsiderPurchases(cik: number,asOf:string,submissionsI
       }
       const issuerBlock=xml.match(/<issuer>[\s\S]*?<\/issuer>/i)?.[0]??'';
       if(Number(read('issuerCik',issuerBlock))!==cik){invalidForm4Count++;recordProviderIssue('SEC Form 4 issuer identity mismatch');return;}
-      const archived=await persistFilingDocument({cik,accession:filing.accession,url,filed:filing.filed,retrievedAt:new Date().toISOString(),asOf,body:xml});
+      const archived=saved?{contentHash:saved.contentHash}:await persistFilingDocument({cik,accession:filing.accession,url,filed:filing.filed,retrievedAt:new Date().toISOString(),asOf,body:xml});
       const blocks = xml.match(new RegExp('<nonDerivativeTransaction[\\s\\S]*?<\\/nonDerivativeTransaction>', 'gi')) ?? [];
       const ownerBlock = xml.match(new RegExp('<reportingOwner>[\\s\\S]*?<\\/reportingOwner>', 'i'))?.[0] ?? '';
       const owner = read('rptOwnerName', ownerBlock) || 'مبلّغ داخلي غير مسمّى';
@@ -695,7 +833,7 @@ export async function fetchInsiderPurchases(cik: number,asOf:string,submissionsI
     if(unattemptedForm4Count)limitations.push(`The ${INSIDER_FORM4_MAX_DURATION_MS/1000}-second profile research budget ended with ${unattemptedForm4Count} selected filing document(s) not fetched; coverage is partial.`);
     if(!failedForm4Count&&!invalidForm4Count&&!unattemptedForm4Count&&reviewedForm4Count<filings.length)limitations.push(`${reviewedForm4Count} of ${filings.length} selected Form 4 filings passed document validation.`);
     const message=complete?'All Form 4 filings in the verified 12-month SEC index window were fetched and reviewed for code-P common-share purchases; code P alone does not distinguish public-market and private purchases.':limitations.join(' ');
-    const observedPurchaseSources=[...new Map(parsed.map(item=>[item.source,{source:'SEC Form 4 code-P common-share transaction',url:item.source,contentHash:item.contentHash,accession:filings.find(filing=>item.source?.includes(filing.accession.replaceAll('-','')))?.accession,periodEnd:item.date,availableAt:item.filed&&item.filed<asOf.slice(0,10)?item.filed+'T23:59:59.000Z':asOf,retrievedAt:new Date().toISOString(),currency:'USD',confidence:'high' as const,rightsStatus:'redistribution-permitted' as const,parserVersion:'form4-common-purchases-v2'}])).values()];
+    const observedPurchaseSources=[...new Map(parsed.map(item=>[item.source,{source:'SEC Form 4 code-P common-share transaction',url:item.source,contentHash:item.contentHash,accession:filings.find(filing=>item.source?.includes(filing.accession.replaceAll('-','')))?.accession,periodEnd:item.date,availableAt:item.filed&&item.filed<asOf.slice(0,10)?item.filed+'T23:59:59.000Z':asOf,retrievedAt:archivedAt.get(item.source??'')??new Date().toISOString(),currency:'USD',confidence:'high' as const,rightsStatus:'redistribution-permitted' as const,parserVersion:'form4-common-purchases-v2'}])).values()];
     return {purchases,observedPurchaseSources,observedPurchaseValue:amendments.length?0:parsed.reduce((sum,item)=>sum+item.value,0),coverage:{...coverage,fetchedForm4Count,failedForm4Count,reviewedForm4Count,invalidForm4Count,unattemptedForm4Count,httpStatusCounts,state,message}};
   } catch(error) {
     const end=asOf.slice(0,10),windowStart=dateOffset(end,-INSIDER_FORM4_WINDOW_DAYS);
@@ -703,13 +841,15 @@ export async function fetchInsiderPurchases(cik: number,asOf:string,submissionsI
   }
 }
 
-async function attachOpportunityEarnings(snapshot: Snapshot, facts: unknown, providerError?: unknown, benchmark?: HistoricalResult | null, splitAdjusted = false, submissions?: unknown, includeFilingIndex = false, form8KItemIndex?:Awaited<ReturnType<typeof fetchSec8KItemIndex>>) {
+async function attachOpportunityEarnings(snapshot: Snapshot, facts: unknown, providerError?: unknown, benchmark?: HistoricalResult | null, splitAdjusted = false, submissions?: unknown, includeFilingIndex = false, form8KItemIndex?:Awaited<ReturnType<typeof fetchSec8KItemIndex>>, financialSourceIndex?:Awaited<ReturnType<typeof fetchSecFinancialFilingSources>>) {
   // The network response arrives after the snapshot's initial quote cut. Stamp
   // the research cut only after acquisition so SEC retrievedAt is never forged
   // into the past or rejected as future evidence.
   let retrievedAt = new Date().toISOString();
   snapshot.asOf = retrievedAt;
-  let reportedEarnings = buildSecEarningsQualityAssessment(Number(snapshot.cik), facts, snapshot.asOf, retrievedAt);
+  // Bulk copies keep their true download time as evidence.
+  const factsAt = () => secBulkCopy(facts)?.retrievedAt ?? retrievedAt, submissionsAt = secBulkCopy(submissions)?.retrievedAt;
+  let reportedEarnings = buildSecEarningsQualityAssessment(Number(snapshot.cik), facts, snapshot.asOf, factsAt());
   let profileFxSeries: EcbDailySeries[] | null = null;
   let profileFxFailure: string | undefined;
   let result: typeof reportedEarnings & { currencyTranslation?: { state: 'complete' | 'partial' | 'unavailable'; sourceCurrency: string; targetCurrency: 'USD'; annualConvertedPeriods: number; quarterlyConvertedPeriods: number; annualWithheldPeriods: number; quarterlyWithheldPeriods: number; source: string; disclosure: string } } = reportedEarnings;
@@ -720,7 +860,7 @@ async function attachOpportunityEarnings(snapshot: Snapshot, facts: unknown, pro
     const fx = await fetchEcbDailySeries(reportedEarnings.coverage.selectedUnit, start, end, reason => { profileFxFailure = reason; });
     profileFxSeries = fx;
     retrievedAt = new Date().toISOString(); snapshot.asOf = retrievedAt;
-    reportedEarnings = buildSecEarningsQualityAssessment(Number(snapshot.cik), facts, snapshot.asOf, retrievedAt);
+    reportedEarnings = buildSecEarningsQualityAssessment(Number(snapshot.cik), facts, snapshot.asOf, factsAt());
     const annual = fx ? convertEarningsPeriodsToUsd(reportedEarnings.periods.annual, reportedEarnings.coverage.selectedUnit, fx, retrievedAt) : null;
     const quarterly = fx ? convertEarningsPeriodsToUsd(reportedEarnings.periods.quarterly, reportedEarnings.coverage.selectedUnit, fx, retrievedAt) : null;
     const annualConverted = annual?.periods ?? reportedEarnings.periods.annual;
@@ -752,13 +892,9 @@ async function attachOpportunityEarnings(snapshot: Snapshot, facts: unknown, pro
   }
   const issuerModel = classifySecIssuerModel(submissions, Number(snapshot.cik));
   const industryModel = issuerModel?.industryModel;
-  if (issuerModel) snapshot.provenance.industryModel = {
-    source: 'SEC EDGAR submissions · issuer SIC classification',
-    url: submissionsUrlFor(Number(snapshot.cik)), periodEnd: snapshot.asOf.slice(0, 10),
-    availableAt: snapshot.asOf, retrievedAt, tag: `SIC ${issuerModel.sic}: ${issuerModel.sicDescription}`,
-    confidence: 'high', rightsStatus: 'unknown',
-  };
-  const financialStrength = buildSecFinancialStrengthInputs(Number(snapshot.cik), facts, snapshot.asOf, retrievedAt, reportedEarnings, industryModel);
+  const industryEvidence = secIndustryEvidence(submissions, Number(snapshot.cik), submissionsAt ?? snapshot.asOf, submissionsAt ?? retrievedAt);
+  if (industryEvidence) snapshot.provenance.industryModel = industryEvidence;
+  const financialStrength = buildSecFinancialStrengthInputs(Number(snapshot.cik), facts, snapshot.asOf, factsAt(), reportedEarnings, industryModel);
   if (profileFxSeries && reportedEarnings.coverage.selectedUnit !== 'USD') {
     const translated = convertFinancialMetricsToUsd(financialStrength.metrics, reportedEarnings.coverage.selectedUnit, profileFxSeries, retrievedAt);
     financialStrength.metrics = translated.metrics;
@@ -811,7 +947,7 @@ async function attachOpportunityEarnings(snapshot: Snapshot, facts: unknown, pro
       readyForScoring: !!financialStrength.assessment,
     },
     technicalTiming,
-    ...(includeFilingIndex ? { secFilings: {...parseSecFilingIndex(submissions, Number(snapshot.cik), snapshot.asOf, 60, retrievedAt),...(form8KItemIndex?{form8KItemIndex}:{})} } : {}),
+    ...(includeFilingIndex ? { secFilings: {...parseSecFilingIndex(submissions, Number(snapshot.cik), submissionsAt ?? snapshot.asOf, 60, submissionsAt ?? retrievedAt),...(form8KItemIndex?{form8KItemIndex}:{}),...(financialSourceIndex?{financialSourceIndex}:{})} } : {}),
   };
   Object.assign(snapshot,alignSnapshotFinancials(snapshot));
 }
@@ -836,16 +972,25 @@ export async function enrichSnapshotsWithSecOpportunity(snapshots: Snapshot[], m
   }
   const url = `https://data.sec.gov/api/xbrl/companyfacts/CIK${String(cik).padStart(10, '0')}.json`;
   try {
-    const [facts, submissions] = await Promise.all([
-      fetchJson(url, 8_000, 6 * 60 * 60_000, 2),
-      fetchJson(submissionsUrlFor(cik), 8_000, 6 * 60 * 60_000, 2).catch(() => null),
+    const [bulkFacts, submissions] = await Promise.all([
+      readSecBulk(url),
+      fetchSecJson(submissionsUrlFor(cik), 8_000, 6 * 60 * 60_000, 2).catch(() => null),
     ]);
-    const filingIndex=await fetchSec8KItemIndex(submissions,cik,new Date().toISOString());
-    const insider=await fetchInsiderPurchases(cik,new Date().toISOString(),submissions);
+    // A copy made before the issuer's latest report would hide that report.
+    const facts = bulkFacts && !factsPredateFiling(bulkFacts, submissions) ? bulkFacts : await fetchJson(url, 8_000, 6 * 60 * 60_000, 2);
+    // A bulk filing index ends at its download, not now: coverage windows end there too.
+    const indexAt = secBulkCopy(submissions)?.retrievedAt ?? new Date().toISOString();
+    const filingIndex=await fetchSec8KItemIndex(submissions,cik,indexAt,indexAt);
+    const insider=await fetchInsiderPurchases(cik,indexAt,submissions);
     await Promise.all(snapshots.map(async snapshot => {
       const stock = marketResearch?.bySymbol?.get(snapshot.symbol);
-      if (stock) attachScanMarketResearch(snapshot, stock);
+      // Evidence retrieved after the saved cutoff is rejected. The history was
+      // fetched after the row was stamped, so the split review failed for
+      // nearly every company until the cutoff moved to this acquisition.
+      if (stock) { snapshot.asOf = new Date().toISOString(); attachScanMarketResearch(snapshot, stock); }
       await attachOpportunityEarnings(snapshot, facts, undefined, marketResearch?.benchmark, stock?.source.includes('Yahoo Finance chart API') && stock.splits !== null, submissions,true,filingIndex);
+      Object.assign(snapshot, applySecModelResearch(snapshot, facts, stock?.source.includes('Yahoo Finance chart API') ? {
+        splits: stock.splits, coverageStart: stock.splitReviewCoverageStart ?? stock.history[0]?.date ?? '', coverageEnd: stock.history.at(-1)?.date ?? '', evidence: snapshot.provenance.history } : undefined));
       snapshot.insiderPurchases=insider.purchases; snapshot.insiderResearch=insider.coverage;
       if(insider.coverage.state==='complete'||insider.purchases.length){snapshot.insiderBuyValue=insider.observedPurchaseValue;snapshot.provenance.insiderBuyValue={source:'SEC ownership filings · observed code-P purchases',dependencies:insider.observedPurchaseSources,url:submissionsUrlFor(cik),periodEnd:snapshot.asOf.slice(0,10),availableAt:snapshot.asOf,retrievedAt:snapshot.asOf,currency:'USD',confidence:insider.coverage.state==='complete'?'high':'low',rightsStatus:'redistribution-permitted',tag:'Partial windows report observed buys only; no claim of complete absence.'};}
       compactTechnicalResearch(snapshot);
@@ -874,7 +1019,7 @@ export function attachScanMarketResearch(snapshot: Snapshot, stock: HistoricalRe
   };
   // Split-adjusted price history does not reconcile the SEC share-count change.
   // Require the event response to cover both reported share observation dates.
-  if(stock.source.includes('Yahoo Finance chart API'))Object.assign(snapshot,reviewShareSplits(snapshot,stock.splits,stock.history[0]?.date??'',last,snapshot.provenance.history));
+  if(stock.source.includes('Yahoo Finance chart API'))Object.assign(snapshot,reviewShareSplits(snapshot,stock.splits,stock.splitReviewCoverageStart??stock.history[0]?.date??'',last,snapshot.provenance.history));
 }
 
 function compactTechnicalResearch(snapshot: Snapshot) {
@@ -902,11 +1047,13 @@ export async function companySnapshot(company: Company, options: { includeOpport
   const googleNewsPromise = fetch(`https://news.google.com/rss/search?q=${encodeURIComponent(`\"${symbol}\" stock`)}&hl=en-US&gl=US&ceid=US:en`, { headers: { 'User-Agent': browserAgent, Accept: 'application/rss+xml,text/xml' }, signal: AbortSignal.timeout(8_000) }).then(r => {if(!r.ok)throw Error(`HTTP ${r.status}`);return r.text();}).catch(error => {issues.push(`Google News RSS: ${error.message}`);return '';});
   const filingsPromise = fetchJson(submissionsUrlFor(company.cik),8_000).catch(error => {issues.push(`SEC submissions: ${error instanceof Error?error.message:'provider request failed'}`);return null;});
   const form8KItemIndexPromise=options.includeOpportunityResearch?filingsPromise.then(payload=>{const indexAsOf=new Date().toISOString();return fetchSec8KItemIndex(payload,company.cik,indexAsOf,indexAsOf).catch(error=>({providerStatus:'unavailable' as const,selectedDocuments:0,fetchedDocuments:0,failedDocuments:0,truncatedDocuments:0,items:[],limitations:[`Bounded SEC 8-K item scan failed: ${error instanceof Error?error.message:'provider request failed'}`]}));}):Promise.resolve(undefined);
+  const financialSourceIndexPromise=options.includeOpportunityResearch?filingsPromise.then(payload=>fetchSecFinancialFilingSources(payload,company.cik,new Date().toISOString()).catch(error=>({providerStatus:'unavailable' as const,selectedDocuments:0,fetchedDocuments:0,failedDocuments:0,truncatedDocuments:0,items:[],limitations:[`SEC financial report source capture failed: ${error instanceof Error?error.message:'provider request failed'}`]}))):Promise.resolve(undefined);
   const insiderPromise = fetchInsiderPurchases(company.cik,now);
-  let history: NonNullable<Snapshot['history']> = [], historyUrl = NASDAQ_SCREENER,historySource='Nasdaq screener · bundled dated fallback',historyRetrievedAt=bundledUniverse.generatedAt,chartMeta:any=null,historySplitAdjusted=false;
+  let history: NonNullable<Snapshot['history']> = [], historyUrl = NASDAQ_SCREENER,historySource='Nasdaq screener · bundled dated fallback',historyRetrievedAt=bundledUniverse.generatedAt,chartMeta:any=null,historySplitAdjusted=false,splitHistory:SplitEventHistory|undefined;
   try {
     const result = await historicalMarketData(symbol, now); historyUrl = result.url;historySource=result.source;historyRetrievedAt=result.retrievedAt;chartMeta=(result as any).meta??null;
     historySplitAdjusted=result.source.includes('Yahoo Finance chart API')&&result.splits!==null;
+    if(historySplitAdjusted)splitHistory={splits:result.splits,coverageStart:result.splitReviewCoverageStart??result.history[0]?.date??'',coverageEnd:result.history.at(-1)?.date??'',evidence:{source:result.source,url:result.url,periodEnd:result.history.at(-1)?.date??now.slice(0,10),availableAt:result.availableAt,retrievedAt:result.retrievedAt,confidence:'medium',rightsStatus:'unknown'}};
     history = result.history.map((row) => ({ date: row.date, close: row.close!, open: row.open ?? undefined, high: row.high ?? undefined, low: row.low ?? undefined, volume: row.volume ?? undefined }));
   } catch (error) { issues.push(`تعذّر تحميل تاريخ Nasdaq: ${error instanceof Error ? error.message : 'خطأ غير معروف'}`) }
 
@@ -935,7 +1082,7 @@ export async function companySnapshot(company: Company, options: { includeOpport
   if(session){snapshot.price=session.price;snapshot.dailyChange=session.dailyChange;snapshot.provenance.price={...quoteEvidence,periodEnd:session.periodEnd,tag:'last completed session close'};snapshot.provenance.dailyChange={...quoteEvidence,periodEnd:session.periodEnd,tag:'last completed close / previous completed close - 1'};}
   if(history.length)snapshot.provenance.history=quoteEvidence;
   if (snapshot.marketCap != null) {const availableAt=company.marketCapAvailableAt||company.quoteAvailableAt||bundledUniverse.generatedAt,source=company.marketCapSource||company.quoteSource||'Nasdaq stock screener';snapshot.provenance.marketCap = { source, url: NASDAQ_SCREENER, periodEnd: availableAt.slice(0, 10), availableAt, retrievedAt: now, currency: 'USD', confidence: source.includes('bundled') ? 'low' : 'medium' };}
-  const [summaryResult, newsResult, googleNewsResult, insiderResult, filingsResult,form8KItemIndex] = await Promise.all([summaryPromise, newsPromise, googleNewsPromise, insiderPromise, filingsPromise,form8KItemIndexPromise]);
+  const [summaryResult, newsResult, googleNewsResult, insiderResult, filingsResult,form8KItemIndex,financialSourceIndex] = await Promise.all([summaryPromise, newsPromise, googleNewsPromise, insiderPromise, filingsPromise,form8KItemIndexPromise,financialSourceIndexPromise]);
   const summary = summaryResult?.data?.summaryData ?? {};
   const summaryValue = (key: string) => String(summary[key]?.value ?? '').trim();
   const summaryEvidence:Provenance={source:'Nasdaq quote summary · observed',url:`https://api.nasdaq.com/api/quote/${encodeURIComponent(symbol)}/summary?assetclass=stocks`,periodEnd:now.slice(0,10),availableAt:now,retrievedAt:now,confidence:'medium'};
@@ -980,7 +1127,7 @@ export async function companySnapshot(company: Company, options: { includeOpport
     }
     await enrichWithYahooProfile(snapshot, symbol, now, profilePromise);
     snapshot.research = { financials: !!snapshot.revenue, valuation: snapshot.evSales != null || snapshot.ps != null, analysts: snapshot.analystTarget != null, sector: !!snapshot.sector };
-    if (options.includeOpportunityResearch) await attachOpportunityEarnings(snapshot, null, factsResult.error, await benchmarkPromise, historySplitAdjusted, filingsResult, true,form8KItemIndex);
+    if (options.includeOpportunityResearch) await attachOpportunityEarnings(snapshot, null, factsResult.error, await benchmarkPromise, historySplitAdjusted, filingsResult, true,form8KItemIndex,financialSourceIndex);
     return translateSnapshotContent(applyFinancingRisk(snapshot));
   }
 
@@ -994,7 +1141,7 @@ export async function companySnapshot(company: Company, options: { includeOpport
     const bundledRecovered=applyBundledFundamentals(snapshot,company.cik,now);
     await enrichWithYahooProfile(snapshot, symbol, now, profilePromise);
     snapshot.research = { financials: bundledRecovered||!!snapshot.revenue, valuation: snapshot.evSales != null || snapshot.ps != null, analysts: snapshot.analystTarget != null, sector: !!snapshot.sector };
-    if (options.includeOpportunityResearch) await attachOpportunityEarnings(snapshot, null, factsResult.error, await benchmarkPromise, historySplitAdjusted, filingsResult, true,form8KItemIndex);
+    if (options.includeOpportunityResearch) await attachOpportunityEarnings(snapshot, null, factsResult.error, await benchmarkPromise, historySplitAdjusted, filingsResult, true,form8KItemIndex,financialSourceIndex);
     return translateSnapshotContent(applyFinancingRisk(snapshot));
   }
 
@@ -1030,8 +1177,15 @@ export async function companySnapshot(company: Company, options: { includeOpport
   snapshot.research = { financials: !!snapshot.revenue, valuation: snapshot.evSales != null || snapshot.ps != null, analysts: snapshot.analystTarget != null, sector: !!snapshot.sector };
   // Preserve the root CIK and facts envelope for issuer-identity validation;
   // the legacy fundamental parsers above intentionally consume `facts` only.
-  if (options.includeOpportunityResearch) await attachOpportunityEarnings(snapshot, factsResult.value, undefined, await benchmarkPromise, historySplitAdjusted, filingsResult, true,form8KItemIndex);
-  return translateSnapshotContent(applyFinancingRisk(enrichFinancials(snapshot,facts,factsUrl)));
+  if (options.includeOpportunityResearch) await attachOpportunityEarnings(snapshot, factsResult.value, undefined, await benchmarkPromise, historySplitAdjusted, filingsResult, true,form8KItemIndex,financialSourceIndex);
+  const enriched=applyFinancingRisk(enrichFinancials(snapshot,facts,factsUrl));
+  // The profile gets the same aligned SEC model facts as the scan. Its clock
+  // moves to the history fetch so that split evidence is not future data.
+  if (options.includeOpportunityResearch&&factsResult.value) {
+    if (splitHistory) enriched.asOf = scanEvidenceAsOf(enriched.asOf, splitHistory.evidence.retrievedAt);
+    Object.assign(enriched, applySecModelResearch(enriched, factsResult.value, splitHistory));
+  }
+  return translateSnapshotContent(enriched);
 }
 
 export function parseNews(xml:string,asOf:string,defaultSource='Yahoo Finance RSS') {

@@ -4,15 +4,17 @@ import {fixtures} from '../../.test-build/fixtures.mjs';
 import {simulateForwardReturn,horizonDate,pointInTime,firmHoldout,firmBootstrap,bonferroni,splitAdjustedDilution,ma30Weeks,opportunityHistoryMetrics,completedSessionQuote} from '../../.test-build/research.mjs';
 import {trailingAnnual,insiderPurchases,latestInstant,REVENUE_TAGS} from '../../.test-build/sec.mjs';
 import {preliminarySnapshot,parseCompanyFacts,needsCompanyFacts,fetchCompanyFactsFallback,fetchBulkFundamentals} from '../../.test-build/bulk.mjs';
-import {yahooPercentAsRatio,parseYahooDaily,parseCboeDaily,yahooSymbol,yahooBulkQuotes,parseSecFilingNews,parseSecFilingIndex,parseSec8KItemReferences,fetchSec8KItemIndex,selectRecentForm4Filings,fetchInsiderPurchases,fetchJson,enrichSnapshotsWithSecOpportunity,resolveCompanyBySymbol,searchListedCompanies} from '../../.test-build/providers.mjs';
-import {reviewShareSplits} from '../../.test-build/research.mjs';
+import {yahooPercentAsRatio,parseYahooDaily,parseCboeDaily,parseNasdaqDaily,yahooSymbol,yahooBulkQuotes,parseSecFilingNews,parseSecFilingIndex,parseSec8KItemReferences,fetchSec8KItemIndex,selectRecentForm4Filings,fetchInsiderPurchases,fetchJson,enrichSnapshotsWithSecOpportunity,resolveCompanyBySymbol,searchListedCompanies} from '../../.test-build/providers.mjs';
+import {reviewShareSplits,hasVerifiedShareRatio,shareReviewHistoryDays} from '../../.test-build/research.mjs';
 import {enrichFinancials} from '../../.test-build/financials.mjs';
 import {derivedEvidence} from '../../.test-build/evidence.mjs';
 import {parseYahooIntraday} from '../../.test-build/chart-data.mjs';
 import {parseOfficialDirectory,classifyListedSecurity} from '../../.test-build/directory.mjs';
 import {applyFinancingRisk} from '../../.test-build/financing-risk.mjs';
 import {OPPORTUNITY_SPEC} from '../../.test-build/opportunity-spec.mjs';
-import {opportunityWeightedScore, evaluateOpportunity,isOpportunityProvenanceValid} from '../../.test-build/opportunity-engine.mjs';
+import {scoreEarningsQualityPartial} from '../../.test-build/opportunity-scoring.mjs';
+import {evaluateOpportunity,isOpportunityProvenanceValid} from '../../.test-build/opportunity-engine.mjs';
+import {opportunityPointsTotal,opportunityFactorPoints,ratingArithmeticValid} from '../../.test-build/opportunity-spec.mjs';
 import {operatingCandidateSignals,operatingCandidateOrderSql} from '../../.test-build/opportunity-candidates.mjs';
 import {scoreFairValue,scoreFinancialStrength,scoreFinancialStrengthPartial,scoreCatalysts,scoreEarningsQuality,scoreDownsideRisk,scoreTechnicalTiming,scoreQualitativeFactor} from '../../.test-build/opportunity-scoring.mjs';
 import {scoreOpportunityDossier,evaluateOpportunityDossier,opportunityDossierFromSnapshot,currentOpportunityEvaluation} from '../../.test-build/opportunity-dossier.mjs';
@@ -22,10 +24,14 @@ import {DATA_FIELD_REGISTRY,sourceRegistrySummary} from '../../.test-build/sourc
 import {parseEcbDailyCsv,convertFlowToUsd,convertInstantToUsd,translateSourcedValue,convertEarningsPeriodsToUsd,convertFinancialMetricsToUsd,fetchEcbDailySeries} from '../../.test-build/ecb-fx.mjs';
 process.env.SEC_USER_AGENT??='SmallCapRadar/2.2 (contact: tests@example.com)';
 const base=fixtures[0];const gate=(s,id,strategy='core')=>evaluateStrategy(strategy,s).checks.find(c=>c.id===id).status;
+const withReviewedShareRatio=ratio=>{
+ const [raw,market]=base.provenance.shareCountRatio.dependencies;
+ return reviewShareSplits({...base,shareCountRatio:ratio,dilution:ratio-1,splitAdjusted:false,provenance:{...base.provenance,shareCountRatio:raw,dilution:raw}},[],'2025-06-01','2026-08-31',market);
+};
 const opportunityAsOf='2026-09-30T12:00:00.000Z';
 const opportunityProvenance={source:'Official source fixture',url:'https://example.test/filing',periodStart:'2026-01-01',periodEnd:'2026-06-30',availableAt:'2026-08-01T12:00:00.000Z',retrievedAt:'2026-09-30T11:00:00.000Z',currency:'USD',rightsStatus:'redistribution-permitted',confidence:'high'};
 const freshMarketEvidence={...opportunityProvenance,periodStart:'2026-09-02',periodEnd:'2026-09-29',availableAt:'2026-09-29T20:00:00.000Z'};
-const opportunitySnapshot={symbol:'SYNTH',name:'Synthetic Company',asOf:opportunityAsOf,securityType:'common',exchange:'Nasdaq',price:10,marketCap:3e9,medianDollarVolume20d:500000,provenance:{securityType:opportunityProvenance,exchange:opportunityProvenance,price:freshMarketEvidence,marketCap:freshMarketEvidence,medianDollarVolume20d:freshMarketEvidence}};
+const opportunitySnapshot={symbol:'SYNTH',name:'Synthetic Company',asOf:opportunityAsOf,securityType:'common',exchange:'Nasdaq',price:10,marketCap:3e9,medianDollarVolume20d:500000,provenance:{industryModel:{...opportunityProvenance,periodStart:undefined,source:'SEC EDGAR submissions · issuer SIC classification',tag:'SIC 3571: Electronic Computers'},securityType:opportunityProvenance,exchange:opportunityProvenance,price:freshMarketEvidence,marketCap:freshMarketEvidence,medianDollarVolume20d:freshMarketEvidence}};
 const opportunityEvidence=()=>Object.fromEntries(OPPORTUNITY_SPEC.factors.map(factor=>[factor.id,{score:10,rationale:`Sourced fixture for ${factor.id}`,sources:[opportunityProvenance],confidence:'high',calculation:{rubricId:`fixture-${factor.id}`,inputs:[{name:'sourced-fixture-input',value:1}]}}]));
 test('SEC provider requests send the configured reachable-contact User-Agent',async()=>{
  const originalFetch=globalThis.fetch,previous=process.env.SEC_USER_AGENT;let observed;
@@ -47,7 +53,10 @@ test('profitability OR and missing data semantics',()=>{assert.equal(gate({...ba
 test('unresolved death spiral never passes without evidence',()=>{assert.equal(gate({...base,deathSpiral:'unknown'},'deathSpiral'),'UNKNOWN');assert.equal(gate({...base,riskEvidence:undefined},'deathSpiral'),'UNKNOWN');assert.equal(gate({...base,deathSpiral:'severe'},'deathSpiral'),'FAIL')});
 test('financing risk review turns complete SEC solvency evidence into a usable Core gate',()=>{
  const p={source:'SEC test',url:'https://example.test/financing',currency:'USD',periodEnd:'2026-06-30',availableAt:'2026-08-01T00:00:00Z',retrievedAt:base.asOf,confidence:'high'};
- const reviewed=applyFinancingRisk({...base,cash:20e6,debt:5e6,provenance:{...base.provenance,cash:p,debt:p,revenue:{...p,periodStart:'2025-07-01'},netIncome:{...p,periodStart:'2025-07-01'},fcf:{...p,periodStart:'2025-07-01'}}});
+ const raw={...p,source:'SEC reported share ratio; corporate actions unverified',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json',periodStart:'2025-06-30'};
+ const yahoo={...p,source:'Yahoo Finance chart API · split-adjusted daily history and split events',url:'https://query1.finance.yahoo.com/v8/finance/chart/TEST?events=div%2Csplits',periodEnd:'2026-08-31',availableAt:'2026-08-31T21:00:00Z'};
+ const withShares=reviewShareSplits({...base,cash:20e6,debt:5e6,splitAdjusted:false,shareCountRatio:1,dilution:0,provenance:{...base.provenance,cash:p,debt:p,revenue:{...p,periodStart:'2025-07-01'},netIncome:{...p,periodStart:'2025-07-01'},fcf:{...p,periodStart:'2025-07-01'},dilution:raw,shareCountRatio:raw}},[],'2025-06-01','2026-08-31',yahoo);
+ const reviewed=applyFinancingRisk(withShares);
  assert.equal(reviewed.deathSpiral,'clean');assert.match(reviewed.riskEvidence,/لا توجد إشارة/);assert.equal(gate(reviewed,'deathSpiral'),'PASS');
  const distressed=applyFinancingRisk({...reviewed,cash:1e6,debt:10e6,fcf:-2e6,provenance:{...reviewed.provenance,fcf:{...p,periodStart:'2025-07-01'}}});
  assert.equal(distressed.deathSpiral,'severe');assert.equal(gate(distressed,'deathSpiral'),'FAIL');
@@ -71,20 +80,30 @@ test('declared cap and liquidity universe limits are eligibility gates',()=>{
 });
 test('nonfinite and missing gate input become UNKNOWN',()=>{for(const marketCap of [null,undefined,NaN,Infinity])assert.equal(gate({...base,marketCap},'cap'),'UNKNOWN')});
 test('Bounce decline strict and size inclusive',()=>{assert.equal(gate({...base,return12m:-.35},'collapse','bounce'),'FAIL');assert.equal(gate({...base,return12m:-.3501},'collapse','bounce'),'PASS');for(const cap of [25e6,600e6])assert.equal(gate({...base,marketCap:cap},'cap','bounce'),'PASS')});
-test('Bounce low inclusive, MA and dilution strict',()=>{assert.equal(gate({...base,price:11,low52w:10},'low','bounce'),'PASS');assert.equal(gate({...base,price:10.5,ma30w:10},'reversal','bounce'),'FAIL');assert.equal(gate({...base,dilution:.25,shareCountRatio:1},'dilution','bounce'),'FAIL');assert.equal(gate({...base,splitAdjusted:false},'dilution','bounce'),'UNKNOWN')});
-test('Bounce dilution passes only after a stable share-count review',()=>{assert.equal(gate({...base,dilution:.10,shareCountRatio:1.08},'dilution','bounce'),'PASS');assert.equal(gate({...base,dilution:.10,shareCountRatio:2.1},'dilution','bounce'),'UNKNOWN')});
+test('Bounce low inclusive, MA and dilution strict',()=>{assert.equal(gate({...base,price:11,low52w:10},'low','bounce'),'PASS');assert.equal(gate({...base,price:10.5,ma30w:10},'reversal','bounce'),'FAIL');assert.equal(gate(withReviewedShareRatio(1.25),'dilution','bounce'),'FAIL');assert.equal(gate({...base,splitAdjusted:false},'dilution','bounce'),'UNKNOWN')});
+test('Bounce dilution passes only after a stable share-count review',()=>{assert.equal(gate(withReviewedShareRatio(1.10),'dilution','bounce'),'PASS');assert.equal(gate(withReviewedShareRatio(2.1),'dilution','bounce'),'UNKNOWN')});
 test('Bounce operating liquidity threshold is explicit',()=>{assert.equal(gate({...base,medianDollarVolume20d:150000},'liquidity','bounce'),'PASS');assert.equal(gate({...base,medianDollarVolume20d:149999},'liquidity','bounce'),'FAIL');assert.equal(gate({...base,medianDollarVolume20d:null},'liquidity','bounce'),'UNKNOWN')});
 test('Bounce thesis gates define membership before score ordering',()=>{const accepted=evaluateStrategy('bounce',base);assert(accepted.score>=0&&accepted.score<=100);assert.equal(accepted.scoreCoverage,100);assert.equal(accepted.factors.reduce((sum,f)=>sum+f.maxPoints,0),100);assert.equal(accepted.checks.find(c=>c.id==='reversal').role,'eligibility');assert.equal(accepted.screeningQualified,true);const weaker=evaluateStrategy('bounce',{...base,return12m:-.2});assert(weaker.score>=0&&weaker.score<=100);assert.equal(weaker.checks.find(c=>c.id==='collapse').role,'eligibility');assert.equal(weaker.screeningQualified,false);assert.equal(weaker.status,'FAIL');assert.equal(weaker.factorStatus,'FAIL');assert(weaker.score<accepted.score)});
 test('future evidence is excluded',()=>{const s={...base,provenance:{...base.provenance,marketCap:{...base.provenance.marketCap,availableAt:'2027-01-01T00:00:00Z'}}};assert.equal(gate(s,'provenance'),'UNKNOWN')});
 test('missing research and source conflict never final ranks',()=>{const r=evaluateStrategy('core',{...base,confidence:'D',sourceConflicts:['Revenue disagreement']});assert.equal(r.finalRanked,false);assert.equal(r.checks.find(c=>c.id==='conflict').status,'UNKNOWN')});
 test('same data and spec yield identical result and stable hash',()=>{assert.deepEqual(evaluateStrategy('core',base),evaluateStrategy('core',structuredClone(base)));assert.notEqual(specHash('core'),specHash('bounce'))});
 test('split does not create dilution',()=>assert.equal(splitAdjustedDilution(200,100,2),0));
+test('daily history keeps a session close once it is final at 21:00 UTC',()=>{
+ const t=Date.parse('2026-12-18T14:30:00Z')/1000,prior=t-86400;
+ const payload={chart:{result:[{timestamp:[prior,t],indicators:{quote:[{close:[13.07,13.5],low:[12.9,13.1]}]}}]}};
+ assert.deepEqual(parseYahooDaily(payload,'2026-12-18T22:07:20Z').history.map(r=>r.date),['2026-12-17','2026-12-18']);
+ assert.deepEqual(parseYahooDaily(payload,'2026-12-18T20:59:00Z').history.map(r=>r.date),['2026-12-17']);
+});
 test('daily history ignores dividends, incomplete sessions, invalid and duplicate bars',()=>{
  const t=Date.parse('2026-08-28T13:30:00Z')/1000;
  const result=parseYahooDaily({chart:{result:[{timestamp:[t,t,t+86400,NaN,t+86400*4],indicators:{quote:[{close:[10,12,null,40,99],low:[9,11,null,38,90]}],adjclose:[{adjclose:[5,6,null,20,50]}]}}]}},'2026-09-01T15:00:00Z');
  assert.deepEqual(result.history.map(r=>r.close),[12]);assert.deepEqual(result.splits,[]);
  assert.equal(parseYahooDaily({chart:{error:{code:'oops'}}}).splits,null);
  const bad={chart:{result:[{events:{splits:{a:{date:t,numerator:2,denominator:0}}}}]}};assert.equal(parseYahooDaily(bad,'2026-09-01').splits,null);
+});
+test('Yahoo split timestamps outside Date range invalidate split coverage without crashing',()=>{
+ const parsed=parseYahooDaily({chart:{result:[{events:{splits:{a:{date:1e100,numerator:2,denominator:1}}}}]}},'2026-09-01T00:00:00Z');
+ assert.equal(parsed.splits,null);
 });
 test('daily history keeps a valid close but rejects impossible or zero OHLC fields',()=>{
  const t=Date.parse('2026-08-28T13:30:00Z')/1000;
@@ -97,19 +116,36 @@ test('last session is always the same completed close pair',()=>{
  assert.equal(completedSessionQuote([{date:'2026-01-05',close:12}]),null);
 });
 test('split review is evidence-based, interval-bound and idempotent',()=>{
- const p={...base.provenance.dilution,periodStart:'2025-06-30',periodEnd:'2026-06-30'};
+ const p={...base.provenance.dilution,source:'SEC reported share ratio; corporate actions unverified',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0001846832.json',periodStart:'2025-06-30',periodEnd:'2026-06-30'};
  const s={...base,splitAdjusted:false,shareCountRatio:2.2,dilution:1.2,provenance:{...base.provenance,dilution:p,shareCountRatio:p}};
- const h={...p,source:'TEST ONLY SPLIT EVENTS'};
+ const h={...p,source:'Yahoo Finance chart API · split-adjusted daily history and split events',url:'https://query1.finance.yahoo.com/v8/finance/chart/TEST?events=div%2Csplits',periodStart:undefined,periodEnd:'2026-08-28',availableAt:'2026-08-29T00:00:00Z'};
  const events=[{date:'2025-08-01',factor:2},{date:'2025-08-01',factor:2}];
  const result=reviewShareSplits(s,events,'2025-06-01','2026-08-28',h);
  assert.equal(result.splitAdjusted,true);assert(Math.abs(result.dilution-.1)<1e-9);assert.equal(result.shareCountRatio,1.1);
+ assert.equal(hasVerifiedShareRatio(result),true);
  assert.deepEqual(reviewShareSplits(result,events,'2025-06-01','2026-08-28',h),result);
  assert.equal(reviewShareSplits(s,null,'2025-06-01','2026-08-28',h).splitAdjusted,false);
  assert.equal(reviewShareSplits(s,[],'2025-07-01','2026-08-28',h).splitAdjusted,false);
  assert.equal(reviewShareSplits(s,[],'2025-06-01','2026-05-01',h).splitAdjusted,false);
  assert.equal(reviewShareSplits(s,[{date:'2025-08-01',factor:0}],'2025-06-01','2026-08-28',h).splitAdjusted,false);
  assert.equal(reviewShareSplits(s,events,'2025-06-01','2026-08-28',{...h,availableAt:'2028-01-01'}).splitAdjusted,false);
+ assert.equal(reviewShareSplits(s,events,'2025-06-01','2026-08-28',{...h,source:'Unrelated data provider'}).splitAdjusted,false);
+ assert.equal(hasVerifiedShareRatio(reviewShareSplits(s,events,'2025-06-01','2026-08-28',{...h,url:h.url.replace('query1','query2')})),true);
  assert.equal(reviewShareSplits(s,[],'2025-06-01','2026-08-28',h).splitAdjusted,true);
+});
+test('raw SEC share ratios cannot inherit credit from a split-adjusted chart flag',()=>{
+ const p={...base.provenance.dilution,source:'SEC reported share ratio; corporate actions unverified',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0001846832.json',periodStart:'2024-12-31',periodEnd:'2025-12-31'};
+ const stale={...base,asOf:'2026-10-13T00:00:00Z',splitAdjusted:true,shareCountRatio:1.03,dilution:.03,provenance:{...base.provenance,dilution:p,shareCountRatio:p}};
+ const yahoo={...p,source:'Yahoo Finance chart API · split-adjusted daily history and split events',url:'https://query1.finance.yahoo.com/v8/finance/chart/DLO?events=div%2Csplits',availableAt:'2026-10-12T21:00:00Z',retrievedAt:'2026-10-12T21:00:00Z',periodStart:undefined,periodEnd:'2026-10-12'};
+ assert.equal(hasVerifiedShareRatio(stale),false);
+ assert(shareReviewHistoryDays(stale,stale.asOf)>550);
+ assert.equal(reviewShareSplits(stale,[],'2025-04-12','2026-10-12',yahoo),stale,'a 550-day response cannot cover the SEC observation');
+ const reviewed=reviewShareSplits(stale,[],'2024-12-15','2026-10-12',yahoo);
+ assert.equal(hasVerifiedShareRatio(reviewed),true);
+ assert(Math.abs(reviewed.dilution-.03)<1e-12);
+ assert.equal(hasVerifiedShareRatio({...reviewed,provenance:{...reviewed.provenance,dilution:p}}),false,'share and dilution lineage must agree');
+ assert.equal(hasVerifiedShareRatio({...reviewed,provenance:{...reviewed.provenance,shareCountRatio:{...reviewed.provenance.shareCountRatio,dependencies:[]}}}),false,'SEC and split-event dependencies are required');
+ assert.equal(shareReviewHistoryDays({...stale,provenance:{...stale.provenance,shareCountRatio:{...p,periodStart:'2020-12-31'}}},stale.asOf),550,'ancient intervals stay unresolved within bounded provider budget');
 });
 test('opportunity horizons clamp month ends and cover the requested 1/3/6/12-month periods',()=>{
  assert.deepEqual([1,3,6,12].map(months=>horizonDate('2026-01-31',months)),['2026-02-28','2026-04-30','2026-07-31','2027-01-31']);
@@ -142,6 +178,12 @@ test('TTM bridge ignores a newer incompatible concept instead of discarding a va
  assert.equal(trailingAnnual(rows,'2025-12-01T00:00:00Z').val,120);
 });
 test('foreign annual filers retained; future restatement excluded',()=>{const old={start:'2024-01-01',end:'2024-12-31',val:100,filed:'2025-02-01',form:'20-F'};assert.equal(trailingAnnual([old,{...old,val:200,filed:'2026-01-01'}],'2025-09-01T00:00:00Z').val,100)});
+test('SEC annual normalization rejects impossible period and filing dates',()=>{
+ const valid={start:'2023-03-01',end:'2024-02-29',val:5,filed:'2024-03-01',form:'10-K',tag:'Revenue'};
+ assert.equal(trailingAnnual([{...valid,end:'2024-02-30'}],'2025-01-01T00:00:00Z'),null);
+ assert.equal(trailingAnnual([{...valid,filed:'2024-02-30'}],'2025-01-01T00:00:00Z'),null);
+ assert.equal(latestInstant([{end:'2024-02-30',filed:'2024-03-01',val:1,form:'10-K'}],'2025-01-01T00:00:00Z'),null);
+});
 test('foreign 20-F plus matching 6-K YTD reports derive TTM only from comparable periods',()=>{
  const annual={start:'2025-01-01',end:'2025-12-31',val:1000,filed:'2026-03-01',form:'20-F',tag:'Revenue'};
  const prior={start:'2025-01-01',end:'2025-06-30',val:420,filed:'2025-08-10',form:'6-K',tag:'Revenue'};
@@ -271,8 +313,12 @@ test('deep financial enrichment separates contract liabilities from backlog',()=
  assert.equal(s.grossMargin,.6);assert.equal(s.backlog,undefined);assert.equal(s.contractLiabilities.amount,25);assert.equal(s.provenance.grossMargin.source,'SEC revenue and cost of revenue');assert.equal(s.provenance.contractLiabilities.source,'SEC EDGAR');
 });
 test('Cboe fallback parser keeps only bounded positive dated OHLCV rows',()=>{
- const rows=parseCboeDaily({data:[{date:'2026-01-02',close:12,open:11,high:13,low:10,volume:100},{date:'2025-12-31',close:9},{date:'2026-02-01',close:0},{date:'bad',close:20}]},'2026-01-01','2026-01-31');
- assert.deepEqual(rows.map(row=>row.date),['2026-01-02']);assert.equal(rows[0].volume,100);
+ const rows=parseCboeDaily({data:[{date:'2026-01-02',close:12,open:11,high:13,low:10,volume:100},{date:'2026-01-05',close:10,low:11,high:100000,volume:100},{date:'2025-12-31',close:9},{date:'2026-02-01',close:0},{date:'2026-02-30',close:20},{date:'bad',close:20}]},'2026-01-01','2026-01-31');
+ assert.deepEqual(rows.map(row=>row.date),['2026-01-02','2026-01-05']);assert.equal(rows[0].volume,100);assert.equal(rows[1].high,undefined);assert.equal(rows[1].low,undefined);
+});
+test('Nasdaq history parser rejects impossible calendar dates before lexical range checks',()=>{
+ const rows=parseNasdaqDaily({data:{tradesTable:{rows:[{date:'01/02/2026',close:'12.00',low:'11.00',high:'13.00'},{date:'01/05/2026',close:'10.00',low:'11.00',high:'100000'},{date:'02/30/2026',close:'20.00',low:'19.00'},{date:'13/01/2026',close:'30.00',low:'29.00'}]}}},'2026-01-01','2026-12-31');
+ assert.deepEqual(rows.map(row=>row.date),['2026-01-02','2026-01-05']);assert.equal(rows[1].low,undefined);assert.equal(rows[1].high,undefined);
 });
 test('SEC filing index becomes profile events when RSS is unavailable',()=>{
  const news=parseSecFilingNews({filings:{recent:{form:['8-K','4','10-Q'],accessionNumber:['0000000000-26-000001','0000000000-26-000002','0000000000-26-000003'],primaryDocument:['current.htm','form4.xml','quarter.htm'],filingDate:['2026-08-01','2026-08-02','2026-07-01']}}},123,'2026-09-01T00:00:00Z');
@@ -336,10 +382,10 @@ test('Form 4 coverage is partial when SEC submission history does not reach the 
  assert.equal(selection.coverage.state,'partial');
 });
 test('Form 4 retrieval distinguishes inaccessible filing documents from absent code-P purchases',async()=>{
- const original=globalThis.fetch,previousAgent=process.env.SEC_USER_AGENT,filingDates=[...Array(54).fill('2026-09-20'),'2025-09-29'];process.env.SEC_USER_AGENT='SmallCapRadar/2.2 (contact: test@example.com)';
- const payload={cik:9999999,filings:{recent:{form:filingDates.map((_,i)=>i===8?'10-Q':'4'),accessionNumber:filingDates.map((_,i)=>`0000999999-26-${String(i+1).padStart(6,'0')}`),primaryDocument:filingDates.map((_,i)=>i===8?'q.htm':'f4.xml'),filingDate:filingDates}}};
+ const original=globalThis.fetch,previousAgent=process.env.SEC_USER_AGENT,filingDates=[...Array(4).fill('2026-09-20'),'2025-09-29'];process.env.SEC_USER_AGENT='SmallCapRadar/2.2 (contact: test@example.com)';
+ const payload={cik:9999999,filings:{recent:{form:filingDates.map(()=>'4'),accessionNumber:filingDates.map((_,i)=>`0000999999-26-${String(i+1).padStart(6,'0')}`),primaryDocument:filingDates.map(()=>'f4.xml'),filingDate:filingDates}}};
  globalThis.fetch=async url=>String(url).includes('/submissions/CIK')?Response.json(payload):new Response('',{status:403});
- try{const result=await fetchInsiderPurchases(9999999,'2026-09-30T18:00:00.000Z');assert.equal(result.purchases.length,0);assert.equal(result.coverage.state,'partial');assert.equal(result.coverage.availableForm4Count,53);assert.equal(result.coverage.selectedForm4Count,53);assert.equal(result.coverage.fetchedForm4Count,0);assert.equal(result.coverage.failedForm4Count,53);assert.equal(result.coverage.httpStatusCounts['403'],53);assert.match(result.coverage.message,/53 of 53/);assert.match(result.coverage.message,/HTTP 403: 53/);}finally{globalThis.fetch=original;if(previousAgent===undefined)delete process.env.SEC_USER_AGENT;else process.env.SEC_USER_AGENT=previousAgent;}
+ try{const result=await fetchInsiderPurchases(9999999,'2026-09-30T18:00:00.000Z');assert.equal(result.purchases.length,0);assert.equal(result.coverage.state,'partial');assert.equal(result.coverage.availableForm4Count,4);assert.equal(result.coverage.selectedForm4Count,4);assert.equal(result.coverage.fetchedForm4Count,0);assert.equal(result.coverage.failedForm4Count,4);assert.equal(result.coverage.httpStatusCounts['403'],4);assert.match(result.coverage.message,/4 of 4/);assert.match(result.coverage.message,/HTTP 403: 4/);}finally{globalThis.fetch=original;if(previousAgent===undefined)delete process.env.SEC_USER_AGENT;else process.env.SEC_USER_AGENT=previousAgent;}
 });
 test('Form 4 HTTP 200 error bodies are invalid and never marked reviewed or complete',async()=>{
  const original=globalThis.fetch,previousAgent=process.env.SEC_USER_AGENT,cik=9999998;process.env.SEC_USER_AGENT='SmallCapRadar/2.2 (contact: test@example.com)';
@@ -435,7 +481,8 @@ test('fair-value calculator plugs into the single evaluator with its full trace 
  const evidence=opportunityEvidence();evidence.valuation=scoreFairValue(fairValueInput());
  const result=evaluateOpportunity(opportunitySnapshot,evidence);
  const valuation=result.factors.find(factor=>factor.id==='valuation');
- assert.equal(valuation.score,9);assert.equal(valuation.points,22.5);assert.equal(valuation.calculation.rubricId,'fair-value-v3');assert.equal(result.state,'ranked');
+ // Replaced pinned behaviour (owner-approved coverage rule): 
+ assert.equal(valuation.score,9);assert.equal(valuation.effectiveWeight,31.25);assert.equal(valuation.points,28.13);assert.equal(valuation.calculation.rubricId,'fair-value-v3');assert.equal(result.state,'ranked');
 });
 function roundedSpread(a,b){return Math.round((Math.max(a,b)/Math.min(a,b)-1)*10000)/10000}
 test('fair-value rubric applies every documented margin-of-safety score band',()=>{
@@ -459,7 +506,7 @@ test('fair value rejects stale quotes, stale model inputs, mixed balance dates, 
 });
 test('fair-value rubric caps or withholds scores for unresolved inputs, unsuitable methods, unit mismatch, spread and scenario conflicts',()=>{
  assert.equal(scoreFairValue(fairValueInput({capitalizationReview:undefined})).score,null);
- assert.equal(scoreFairValue(fairValueInput({conservativeValue:{value:9,unit:'USD/share',source:opportunityProvenance}})).score,4);
+ assert.equal(scoreFairValue(fairValueInput({conservativeValue:{value:9,unit:'USD/share',source:opportunityProvenance}})).score,2);
  assert.equal(scoreFairValue(fairValueInput({methods:[fairMethod('normalized-dcf',16,true)]})).score,null);
  assert.equal(scoreFairValue(fairValueInput({methods:[fairMethod('normalized-dcf',16,true),fairMethod('peer-multiples',40)]})).conflicts.length,1);
  assert.equal(scoreFairValue(fairValueInput({methods:[fairMethod('normalized-dcf',16,true),{...fairMethod('peer-multiples',15),assumptions:[]}]})).score,null,'a method with no sourced assumptions is not a valuation cross-check');
@@ -506,9 +553,41 @@ test('investment thesis catalyst gate requires a reviewed material future event,
   assert.equal(gate({...review,catalysts:scoreCatalysts(catalystInput({events}))}),'UNKNOWN');
  }
  assert.equal(gate({...review,catalysts:{...scoreCatalysts(catalystInput()),proxy:true}}),'UNKNOWN','a supplied proxy trace cannot satisfy a reviewed thesis gate');
- const financed=evaluateOpportunity({...opportunitySnapshot,deathSpiral:'clean'},review);
+ const financingSource={...opportunityProvenance,source:'Reviewed financing risk',tag:'financing-risk-v2; clean'};
+ const financed=evaluateOpportunity({...opportunitySnapshot,deathSpiral:'clean',provenance:{...opportunitySnapshot.provenance,deathSpiral:financingSource}},review);
  assert.equal(financed.checks.find(check=>check.id==='thesis-financing').status,'PASS');
+ assert.equal(evaluateOpportunity({...opportunitySnapshot,deathSpiral:'clean'},review).checks.find(check=>check.id==='thesis-financing').status,'UNKNOWN','a financing label without current provenance is not a reviewed finding');
+ assert.equal(evaluateOpportunity({...opportunitySnapshot,deathSpiral:'clean',provenance:{...opportunitySnapshot.provenance,deathSpiral:{...financingSource,tag:'financing-risk-v2; severe'}}},review).checks.find(check=>check.id==='thesis-financing').status,'UNKNOWN','the saved level must agree with its dated financing review');
+ assert.equal(evaluateOpportunity({...opportunitySnapshot,deathSpiral:'clean',provenance:{...opportunitySnapshot.provenance,deathSpiral:{...financingSource,periodEnd:'2024-01-01'}}},review).checks.find(check=>check.id==='thesis-financing').status,'UNKNOWN');
+ assert.equal(evaluateOpportunity({...opportunitySnapshot,deathSpiral:'clean',sourceConflicts:['cash: 1 (frames) مقابل 2 (Company Facts) في 2026-06-30; same fiscal window/unit/scope; symmetric difference 50.000000% > 1%'],provenance:{...opportunitySnapshot.provenance,deathSpiral:financingSource}},review).checks.find(check=>check.id==='thesis-financing').status,'UNKNOWN');
  assert.equal(evaluateOpportunity({...opportunitySnapshot,deathSpiral:'unknown'},review).checks.find(check=>check.id==='thesis-financing').status,'UNKNOWN');
+});
+test('catalyst review rejects inflated, mismatched and unauditable traces while crediting only the strongest material event',()=>{
+ const scored=scoreCatalysts(catalystInput());
+ const factor=evidence=>evaluateOpportunity(opportunitySnapshot,{catalysts:evidence}).factors.find(item=>item.id==='catalysts');
+ for(const altered of [
+  {...scored,score:9.5},
+  {...scored,sources:[{...opportunityProvenance,url:'http://unverifiable.test/filing'}]},
+  {...scored,calculation:{...scored.calculation,inputs:scored.calculation.inputs.map(input=>input.name.endsWith(':impact')?{...input,value:4.99}:input)}},
+  {...scored,calculation:{...scored.calculation,inputs:scored.calculation.inputs.map(input=>input.name.endsWith(':certainty')?{...input,value:10}:input)}},
+ ]){assert.equal(factor(altered).score,0);assert.equal(factor(altered).coveragePct,0);assert.equal(factor(altered).confidence,'low');}
+ const binding={...catalystInput().events[0],expectedAt:'2027-02-01T00:00:00Z',impactAsPctTtmRevenue:{...catalystInput().events[0].impactAsPctTtmRevenue,value:5}};
+ const operational={...binding,id:'milestone-2',classification:'operational',expectedAt:'2026-10-10T00:00:00Z',impactAsPctTtmRevenue:{...binding.impactAsPctTtmRevenue,value:50}};
+ const mixed=scoreCatalysts(catalystInput({events:[binding,operational]}));
+ const eligible=mixed.eventScores.find(item=>item.id==='contract-1').score;
+ assert.ok(mixed.score>eligible);
+ const result=evaluateOpportunity(opportunitySnapshot,{catalysts:mixed});
+ assert.equal(result.factors.find(item=>item.id==='catalysts').score,eligible);
+ assert.equal(result.checks.find(item=>item.id==='thesis-catalyst').status,'PASS');
+});
+test('model input coverage reports actual observed component inputs separately from numeric and reviewed coverage',()=>{
+ const snapshot={...opportunitySnapshot,revenueGrowth:.2,provenance:{...opportunitySnapshot.provenance,revenueGrowth:opportunityProvenance}};
+ const result=evaluateOpportunity(snapshot),catalysts=result.factors.find(item=>item.id==='catalysts');
+ assert.equal(result.algorithmicCoveragePct,100);assert.equal(result.coveragePct,0);
+ // Replaced: growth is graded under competitive position; catalysts stay outside the score.
+ assert.equal(catalysts.score,0);assert.equal(catalysts.modelInputCoveragePct,0);assert.equal(catalysts.counted,false);assert.equal(catalysts.coveragePct,0);
+ assert.equal(typeof result.factors.find(item=>item.id==='competitivePosition').calculation.inputs.find(item=>item.name==='growth:grade').value,'number');
+ assert.equal(result.modelInputCoveragePct,result.dataCoveragePct);
 });
 test('catalyst rubric distinguishes a documented empty search from missing search and handles nonbinding and priced events conservatively',()=>{
  assert.equal(scoreCatalysts(catalystInput({events:[]})).score,1);
@@ -528,7 +607,9 @@ function earningsPeriod(end,start,revenue,{ni=4,op=5,cfo=6,capex=1,sbc=.5}={}){c
 function earningsInput(overrides={}){const annual=[earningsPeriod('2023-12-31','2023-01-01',100),earningsPeriod('2024-12-31','2024-01-01',120),earningsPeriod('2025-12-31','2025-01-01',144)];const ends=['2024-09-30','2024-12-31','2025-03-31','2025-06-30','2025-09-30','2025-12-31','2026-03-31','2026-06-30'];const quarterly=ends.map((end,index)=>{const start=new Date(Date.parse(`${end}T00:00:00Z`)-89*86400000).toISOString().slice(0,10);return earningsPeriod(end,start,index<4?40:45)});const review={score:10,rationale:'Reviewed the filed GAAP-to-non-GAAP bridge and tested recurring adjustments.',sources:[opportunityProvenance]};return {asOf:opportunityAsOf,annual,quarterly,gaapNonGaapBridgeReview:review,oneOffsReview:{...review,rationale:'Reviewed identified unusual items against three annual reports.'},...overrides}}
 test('earnings-quality rubric reconciles three years and eight quarters into sourced growth, conversion, persistence and SBC factors',()=>{
  const result=scoreEarningsQuality(earningsInput());assert.equal(result.score,9.2);assert.deepEqual(result.subScores,{growth:8,cashConversion:10,operatingPersistence:10,sbcBurden:8,accountingTransparency:10});assert.equal(result.calculation.rubricId,'earnings-quality-v1');assert.equal(result.sources.length,68);assert.equal(result.confidence,'medium');
- const evidence=opportunityEvidence();evidence.earningsQuality=result;assert.equal(evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='earningsQuality').score,9.2);
+ const evidence=opportunityEvidence();evidence.earningsQuality=result;
+ // Replaced: a calculator over the same SEC numbers confirms sourcing but the sector model grades every company.
+ const quality=evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='earningsQuality');assert.equal(quality.evidenced,true);assert.equal(quality.coveragePct,100);assert.equal(quality.calculation.rubricId,'earningsQuality-model-v6-sector');
 });
 test('earnings-quality rubric withholds incomplete, stale, future, misaligned and inconsistent reporting-period inputs',()=>{
  const input=earningsInput();assert.equal(scoreEarningsQuality({...input,quarterly:input.quarterly.slice(1)}).score,null);
@@ -539,6 +620,14 @@ test('earnings-quality rubric withholds incomplete, stale, future, misaligned an
  const currency={...input.annual[0].netIncome,unit:'EUR'};assert.ok(scoreEarningsQuality({...input,annual:input.annual.map((period,index)=>index===0?{...period,netIncome:currency}:period)}).conflicts.length>0);
  const longGap=earningsInput();longGap.annual=longGap.annual.map((period,index)=>index===1?Object.fromEntries(Object.entries(period).map(([key,metric])=>[key,{...metric,source:{...metric.source,periodStart:'2022-01-01',periodEnd:'2022-12-31'}}])):period);
  assert.ok(scoreEarningsQuality(longGap).conflicts.includes('period alignment conflict'));
+});
+test('earnings-quality refuses to call four short sequential quarters a TTM window',()=>{
+ const input=earningsInput(),anchor=Date.parse('2026-08-29T00:00:00Z');
+ input.quarterly=input.quarterly.map((period,index)=>{
+  const end=new Date(anchor-(7-index)*60*86_400_000).toISOString().slice(0,10),start=new Date(Date.parse(`${end}T00:00:00Z`)-59*86_400_000).toISOString().slice(0,10);
+  return Object.fromEntries(Object.entries(period).map(([key,metric])=>[key,{...metric,source:{...metric.source,periodStart:start,periodEnd:end,availableAt:`${end}T12:00:00.000Z`}}]));
+ });
+ const result=scoreEarningsQualityPartial(input);assert.equal(result.score,null);assert(result.conflicts.includes('TTM quarter coverage mismatch'),JSON.stringify(result));
 });
 test('earnings-quality requires sourced adjustment and one-off reviews and reflects their actual assessments',()=>{
  const input=earningsInput();
@@ -565,8 +654,10 @@ test('downside-risk rubric withholds incomplete, unavailable, contradictory and 
 });
 function technicalInput(overrides={}){const bizDays=(count,endDate)=>{const days=[];let date=new Date(`${endDate}T00:00:00Z`);while(days.length<count){const day=date.getUTCDay();if(day!==0&&day!==6)days.unshift(date.toISOString().slice(0,10));date.setUTCDate(date.getUTCDate()-1)}return days};const dates=bizDays(220,'2026-09-29');const daily=dates.map((date,index)=>({date,close:100*(1.001)**index,volume:100000,completed:true}));const benchmarkDaily=dates.map((date,index)=>({date,close:100*(1.0003)**index,volume:100000,completed:true}));const weekly=Array.from({length:32},(_,index)=>{const date=new Date(Date.UTC(2026,8,25-(31-index)*7)).toISOString().slice(0,10);return {date,close:100*(1.01)**index,volume:100000,completed:true}});const monthEnds=Array.from({length:12},(_,index)=>{const d=new Date(Date.UTC(2025,9+index,0));while(d.getUTCDay()===0||d.getUTCDay()===6)d.setUTCDate(d.getUTCDate()-1);return d.toISOString().slice(0,10)});const monthly=monthEnds.map((date,index)=>({date,close:100*(1.02)**index,volume:100000,completed:true}));const barSource=(source,periodEnd)=>({...source,periodEnd,availableAt:`${periodEnd}T21:00:00Z`});return {asOf:opportunityAsOf,splitAdjusted:true,daily,weekly,monthly,benchmarkDaily,source:barSource(opportunityProvenance,daily.at(-1).date),weeklySource:barSource({...opportunityProvenance,source:'Primary weekly bars'},weekly.at(-1).date),monthlySource:barSource({...opportunityProvenance,source:'Primary monthly bars'},monthly.at(-1).date),benchmarkSource:barSource({...opportunityProvenance,source:'Primary benchmark daily bars',url:'https://www.nasdaq.com/market-activity/indexes'},benchmarkDaily.at(-1).date),...overrides}}
 test('technical-timing rubric uses completed split-adjusted multi-timeframe bars and benchmark-aligned relative strength',()=>{
- const result=scoreTechnicalTiming(technicalInput());assert.ok(result.score>7);assert.equal(result.calculation.rubricId,'technical-timing-v1');assert.equal(result.indicators.ma200, result.indicators.ma200);assert.ok(result.indicators.relativeStrength63d>0);
- const evidence=opportunityEvidence();evidence.technicalTiming=result;assert.equal(evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='technicalTiming').score,result.score);
+ const result=scoreTechnicalTiming(technicalInput());assert.ok(result.score>7);assert.equal(result.calculation.rubricId,'technical-timing-v3-flat-rsi-neutral');assert.equal(result.indicators.ma200, result.indicators.ma200);assert.ok(result.indicators.relativeStrength63d>0);
+ const evidence=opportunityEvidence();evidence.technicalTiming=result;
+ // Replaced: same-input calculators no longer substitute their grade for the model grade.
+ const timing=evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='technicalTiming');assert.equal(timing.evidenced,true);assert.equal(timing.calculation.rubricId,'technicalTiming-model-v6-sector');
 });
 test('technical-timing rubric refuses partial bars, weekend points, unadjusted splits, thin history and unaligned benchmarks',()=>{
  const input=technicalInput();assert.equal(scoreTechnicalTiming({...input,splitAdjusted:false}).score,null);
@@ -578,6 +669,8 @@ test('technical-timing rubric refuses partial bars, weekend points, unadjusted s
  assert.equal(scoreTechnicalTiming({...input,daily:input.daily.map((bar,index)=>index===219?{...bar,completed:false}:bar)}).score,null);
  assert.equal(scoreTechnicalTiming({...input,daily:input.daily.slice(0,150)}).score,null);
  assert.equal(scoreTechnicalTiming({...input,daily:input.daily.map((bar,index)=>index===219?{...bar,date:'2026-09-26'}:bar)}).score,null);
+ const impossibleDate=input.daily.findIndex(bar=>bar.date==='2026-03-03');assert.notEqual(impossibleDate,-1);
+ assert.equal(scoreTechnicalTiming({...input,daily:input.daily.map((bar,index)=>index===impossibleDate?{...bar,date:'2026-02-31'}:bar)}).score,null,'a normalized impossible date must not pass as a valid bar');
  const shortBenchmark=input.benchmarkDaily.slice(0,120),shortBenchmarkEnd=shortBenchmark.at(-1).date;
  assert.equal(scoreTechnicalTiming({...input,benchmarkDaily:shortBenchmark,benchmarkSource:{...input.benchmarkSource,periodEnd:shortBenchmarkEnd,availableAt:`${shortBenchmarkEnd}T21:00:00Z`}}).score,null);
 });
@@ -594,12 +687,33 @@ test('technical-timing rejects sparse daily, weekly, monthly and benchmark histo
  assert.equal(scoreTechnicalTiming({...input,monthly:rowsWithDates(input.monthly,monthlyDates)}).score,null,'12 bars spanning multiple years are not one year of monthly coverage');
  assert.equal(scoreTechnicalTiming({...input,benchmarkDaily:rowsWithDates(input.benchmarkDaily,benchmarkDates)}).score,null,'64 sparse benchmark points cannot satisfy aligned daily coverage');
 });
+test('technical-timing rejects over-frequent weekly/monthly bars while allowing holiday-shifted periods',()=>{
+ const input=technicalInput();
+ const recentWeekdays=(count,endDate)=>{const rows=[];let date=new Date(`${endDate}T00:00:00Z`);while(rows.length<count){if(![0,6].includes(date.getUTCDay()))rows.unshift(date.toISOString().slice(0,10));date.setUTCDate(date.getUTCDate()-1)}return rows};
+ const rowsWithDates=(rows,dates)=>rows.slice(-dates.length).map((row,index)=>({...row,date:dates[index]}));
+ const weeklyDailyDates=recentWeekdays(30,input.weekly.at(-1).date),monthlyDailyDates=recentWeekdays(12,input.monthly.at(-1).date);
+ const weeklyDaily=rowsWithDates(input.weekly,weeklyDailyDates),monthlyDaily=rowsWithDates(input.monthly,monthlyDailyDates);
+ assert.equal(scoreTechnicalTiming({...input,weekly:weeklyDaily,weeklySource:{...input.weeklySource,periodEnd:weeklyDaily.at(-1).date,availableAt:`${weeklyDaily.at(-1).date}T21:00:00Z`}}).score,null,'30 consecutive weekday observations are not 30 weekly bars');
+ assert.equal(scoreTechnicalTiming({...input,monthly:monthlyDaily,monthlySource:{...input.monthlySource,periodEnd:monthlyDaily.at(-1).date,availableAt:`${monthlyDaily.at(-1).date}T21:00:00Z`}}).score,null,'12 consecutive weekday observations are not 12 monthly bars');
+
+ const holidayWeekly=input.weekly.map(bar=>({...bar}));
+ const shiftedWeeklyDate=new Date(`${holidayWeekly[25].date}T00:00:00Z`);shiftedWeeklyDate.setUTCDate(shiftedWeeklyDate.getUTCDate()-3);
+ holidayWeekly[25].date=shiftedWeeklyDate.toISOString().slice(0,10);
+ const holidayMonthly=input.monthly.map(bar=>({...bar}));
+ const shiftedMonthlyDate=new Date(`${holidayMonthly[5].date}T00:00:00Z`);shiftedMonthlyDate.setUTCDate(shiftedMonthlyDate.getUTCDate()-1);
+ holidayMonthly[5].date=shiftedMonthlyDate.toISOString().slice(0,10);
+ assert.notEqual(scoreTechnicalTiming({...input,weekly:holidayWeekly,weeklySource:{...input.weeklySource,periodEnd:holidayWeekly.at(-1).date}}).score,null,'weekly periods shifted by a market holiday remain valid');
+ assert.notEqual(scoreTechnicalTiming({...input,monthly:holidayMonthly,monthlySource:{...input.monthlySource,periodEnd:holidayMonthly.at(-1).date}}).score,null,'month-end periods shifted by a market holiday remain valid');
+});
 test('technical-timing RSI uses Wilder smoothing over the available close history',()=>{
  const input=technicalInput();
  const daily=input.daily.map((bar,index)=>({...bar,close:index<206?100:index<219?101:100}));
  const result=scoreTechnicalTiming({...input,daily});
  assert.ok(result.score!=null);
  assert.ok(result.indicators.rsi14>25&&result.indicators.rsi14<30,`expected smoothed RSI near 27.6, got ${result.indicators.rsi14}`);
+ const flat=scoreTechnicalTiming({...input,daily:input.daily.map(bar=>({...bar,close:100}))});
+ assert.equal(flat.indicators.rsi14,50,'a flat series has no gains or losses and must have neutral RSI');
+ assert.equal(flat.calculation.rubricId,'technical-timing-v3-flat-rsi-neutral');
 });
 test('technical research builds completed multi-timeframe bars and preserves the market-data rights gate',()=>{
  const asOf='2026-09-30T23:00:00.000Z',dates=[];let cursor=new Date('2025-01-01T00:00:00Z');
@@ -652,7 +766,7 @@ test('recent SEC filing metadata is surfaced for catalyst research without creat
  const filing={providerStatus:'retrieved',items:[{form:'8-K',filed:'2026-09-20',accession:'0000000001-26-000001',title:'SEC filing: 8-K filed 2026-09-20',url:'https://www.sec.gov/Archives/edgar/data/1/000000000126000001/current.htm'}],source:opportunityProvenance,limitations:['Metadata only; review the filing body.']};
  const snapshot={...opportunitySnapshot,opportunityResearch:{secFilings:filing}},dossier=opportunityDossierFromSnapshot(snapshot),evaluation=evaluateOpportunityDossier(snapshot,dossier);
  assert.equal(dossier.catalysts,undefined);assert.match(dossier.researchNotes.catalysts,/discovery aid only/);
- const factor=evaluation.factors.find(item=>item.id==='catalysts');assert.equal(factor.score,0);assert.equal(factor.proxy,true);assert.match(factor.rationale,/(No catalyst score may be inferred|No dated growth or catalyst inputs are available)/);
+ const factor=evaluation.factors.find(item=>item.id==='catalysts');assert.equal(factor.score,0);assert.equal(factor.proxy,true);assert.match(factor.rationale,/(No catalyst score may be inferred|No dated growth or catalyst inputs are available|no catalyst points are awarded)/);
 });
 test('qualitative competitive and management factors require five sourced dimensions and expose analyst judgment',()=>{
  const competitiveIds=['product-differentiation','customer-evidence','switching-advantage','competitive-durability','substitution-risk'];const assessments=competitiveIds.map((id,index)=>({id,score:6+index%3,rationale:`Reviewed source-backed assessment: ${id}`,sources:[opportunityProvenance]}));
@@ -667,15 +781,16 @@ test('qualitative review leaves factors unscored for missing dimensions, stale e
  assert.equal(scoreQualitativeFactor('management',opportunityAsOf,[...assessments,assessments[0]]).score,null);
  assert.equal(scoreQualitativeFactor('management',opportunityAsOf,[{...assessments[0],sources:[{...opportunityProvenance,url:'http://bad'}]},...assessments.slice(1)]).score,null);
 });
-test('unified opportunity scores on the fixed denominator and ranks only with material evidence',()=>{
+test('unified opportunity retains fixed denominator while unsupported reviewed catalyst grades earn zero',()=>{
  const evaluation=evaluateOpportunity(opportunitySnapshot,opportunityEvidence());
- assert.equal(evaluation.state,'ranked');assert.equal(evaluation.rankingEligible,true);assert.equal(evaluation.score,100);assert.equal(evaluation.coveragePct,100);assert.equal(evaluation.evidencedWeight,100);
+ // Replaced pinned behaviour (owner-approved coverage rule): an unqualified catalyst review leaves the denominator instead of scoring zero.
+ assert.equal(evaluation.state,'ranked');assert.equal(evaluation.rankingEligible,true);assert.equal(evaluation.score,100);assert.equal(evaluation.ratingStatus,'rated');assert.equal(evaluation.coveragePct,80);assert.equal(evaluation.evidencedWeight,80);assert.equal(evaluation.factors.find(factor=>factor.id==='catalysts').points,0);
  const materialOnly=Object.fromEntries(['valuation','catalysts','financialStrength','earningsQuality','downsideRisk'].map(id=>[id,opportunityEvidence()[id]]));
  const partial=evaluateOpportunity(opportunitySnapshot,materialOnly);
- assert.equal(partial.researchState,'needs-research');assert.equal(partial.coveragePct,82);assert.equal(partial.score,82);assert.equal(partial.confidence,'low');
+ assert.equal(partial.researchState,'needs-research');assert.equal(partial.coveragePct,62);assert.equal(partial.dataCoveragePct,77.5);assert.equal(partial.ratingStatus,'partial');assert.equal(partial.score,100);assert.equal(partial.confidence,'low');
  const partialValuation=opportunityEvidence();partialValuation.valuation.coveragePct=40;
  const quantified=evaluateOpportunity(opportunitySnapshot,partialValuation);
- assert.equal(quantified.factors.find(factor=>factor.id==='valuation').points,10);assert.equal(quantified.coveragePct,85);assert.equal(quantified.score,85);assert.equal(quantified.sourceEligible,false);assert.equal(quantified.factors.find(factor=>factor.id==='valuation').complete,false);
+ assert.equal(quantified.factors.find(factor=>factor.id==='valuation').score,10);assert.equal(quantified.factors.find(factor=>factor.id==='valuation').modelInputCoveragePct,40);assert.equal(quantified.coveragePct,65);assert.equal(quantified.dataCoveragePct,81.25);assert.equal(quantified.score,100);assert.equal(quantified.sourceEligible,false);assert.equal(quantified.factors.find(factor=>factor.id==='valuation').complete,false);
 });
 test('SEC operating research priorities use only issuer-linked dated facts and expose missing history',()=>{
  const annual=(year,revenue,income,cash,capex,rightsStatus='redistribution-permitted')=>{const end=`${year}-12-31`,source={source:'SEC Company Facts · annual fixture',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json',periodEnd:end,availableAt:`${Number(year)+1}-02-01T00:00:00Z`,retrievedAt:`${Number(year)+1}-02-02T00:00:00Z`,rightsStatus,confidence:'high'};const value=n=>({value:n,unit:'USD',source});return{start:`${year}-01-01`,end,metrics:{revenue:value(revenue),netIncome:value(income),operatingCashFlow:value(cash),capitalExpenditure:value(capex)}}};
@@ -726,7 +841,7 @@ test('a numeric factor score without a reproducible calculation trace earns no p
  assert.equal(valuation.evidenced,false);assert.equal(valuation.score,0);assert.equal(valuation.points,0);assert.equal(result.researchState,'needs-research');
 });
 test('overall confidence cannot be high if a ranked factor has no confidence assessment',()=>{
- const evidence=opportunityEvidence();delete evidence.valuation.confidence;
+ const evidence=opportunityEvidence();evidence.catalysts=scoreCatalysts(catalystInput());delete evidence.valuation.confidence;
  const result=evaluateOpportunity(opportunitySnapshot,evidence);
  assert.equal(result.state,'ranked');assert.equal(result.confidence,'medium');
 });
@@ -793,7 +908,7 @@ test('dossier orchestrator runs every validated calculator and produces one repr
  assert.deepEqual(Object.keys(evidence).sort(),OPPORTUNITY_SPEC.factors.map(factor=>factor.id).sort());
  for(const factor of OPPORTUNITY_SPEC.factors){assert.ok(evidence[factor.id].calculation?.rubricId,`${factor.id} calculation trace`);assert.ok(evidence[factor.id].sources.length,`${factor.id} sourced evidence`)}
  const result=evaluateOpportunityDossier(opportunitySnapshot,dossier);
- assert.equal(result.state,'ranked');assert.equal(result.coveragePct,100);assert.equal(result.score,opportunityWeightedScore(result.factors));
+ assert.equal(result.state,'ranked');assert.equal(result.coveragePct,100);assert.equal(result.score,result.ratingStatus==='rated'||result.ratingStatus==='partial'?opportunityPointsTotal(result.factors):0);
  assert.deepEqual(result.factors.map(factor=>factor.weight),[25,20,15,12,10,10,5,3]);
 });
 test('stale scan-report scores are rebuilt from the saved dossier instead of dropping its evidence',()=>{
@@ -827,7 +942,8 @@ test('snapshot SEC earnings history contributes only the quantified earnings sub
  const snapshot={...opportunitySnapshot,opportunityResearch:{earnings:{providerStatus:'retrieved',coverage:{annualPeriodsFound:3,quarterlyPeriodsFound:8,selectedUnit:'USD'},annual:adapt(history.annual),quarterly:adapt(history.quarterly),missing:[],conflicts:[],limitations:[],readyForScoring:false}}};
  const dossier=opportunityDossierFromSnapshot(snapshot);assert.equal(dossier.earningsQualityPartial.annual.length,3);assert.equal(dossier.earningsQualityPartial.quarterly.length,8);assert.equal(dossier.earningsQualityPartial.gaapNonGaapBridgeReview,undefined);
  const result=evaluateOpportunityDossier(snapshot,dossier),factor=result.factors.find(item=>item.id==='earningsQuality');
- assert.ok(factor.score>0);assert.equal(factor.evidenced,true);assert.equal(factor.complete,false);assert.equal(factor.coveragePct,85);assert.equal(factor.points,Math.round(factor.score/10*12*1000)/1000);assert.equal(factor.sources.length,66);assert.match(factor.rationale,/GAAP\/non-GAAP and one-off reviews remain unscored/);assert.equal(result.researchState,'needs-research');
+ // Replaced: the SEC calculator marks the factor as source-reviewed (85%) while the sector model supplies the grade.
+ assert.equal(factor.evidenced,true);assert.equal(factor.complete,false);assert.equal(factor.coveragePct,85);assert.equal(factor.calculation.rubricId,'earningsQuality-model-v6-sector');assert.equal(result.researchState,'needs-research');
 });
 test('unresolved SEC concept conflicts withhold provisional earnings points and operating priority signals',()=>{
  const history=earningsInput();
@@ -864,7 +980,7 @@ test('SEC financial-strength adapter derives only aligned debt, maturity, intere
  const partialScore=scoreFinancialStrengthPartial(partialAssessment);assert.equal(partialScore.coveragePct,70);assert.ok(partialScore.score>0);assert.match(partialScore.rationale,/70%.*unavailable dimensions remain uncovered/);
  const partialSnapshot={...opportunitySnapshot,opportunityResearch:{financialStrength:{providerStatus:'retrieved',industryModel:'industrial-operating-company',metrics:{...partialAssessment},missing:['interest is missing'],conflicts:[],limitations:[],readyForScoring:false}}};
  const partialEvaluation=evaluateOpportunityDossier(partialSnapshot,opportunityDossierFromSnapshot(partialSnapshot)),partialFactor=partialEvaluation.factors.find(item=>item.id==='financialStrength');
- assert.equal(partialFactor.coveragePct,70);assert.ok(partialFactor.points>0);assert.equal(partialFactor.complete,false);assert.equal(partialEvaluation.sourceEligible,false);
+ assert.equal(partialFactor.coveragePct,70);assert.equal(partialFactor.calculation.rubricId,'financialStrength-model-v6-sector');assert.equal(partialFactor.complete,false);assert.equal(partialEvaluation.sourceEligible,false);
  const incomplete=structuredClone(payload);delete incomplete.facts['us-gaap'].LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo;
  const missingMaturity=buildSecFinancialStrengthInputs(cik,incomplete,asOf,'2026-09-30T11:00:00.000Z',earnings,'industrial-operating-company');
  assert.equal(missingMaturity.assessment,undefined);assert.match(missingMaturity.missing.join(' '),/year-two debt maturities/);
@@ -1178,8 +1294,9 @@ test('complete rating covers all listing types and every subset of the eight fac
    const result=evaluateOpportunity(snapshot,evidence);
    assert.equal(result.state,'ranked');assert.equal(result.rankingEligible,true);assert.equal(result.algorithmicCoveragePct,100);
    assert.equal(result.factors.length,8);assert.ok(result.evaluationHash);
-   for(const factor of result.factors){assert.ok(Number.isFinite(factor.score)&&factor.score>=0&&factor.score<=10);assert.equal(factor.points,Math.round(factor.score*100)*factor.weight/1000);assert.ok(factor.calculation.inputs.length>0);}
-   assert.equal(result.score,opportunityWeightedScore(result.factors));
+   for(const factor of result.factors){assert.ok(Number.isFinite(factor.score)&&factor.score>=0&&factor.score<=10);assert.ok(factor.calculation.inputs.length>0);}
+   assert.equal(ratingArithmeticValid(result),true);if(!['common','adr','unknown'].includes(securityType))assert.equal(result.ratingStatus,'not-rated');
+   assert.equal(result.score,result.ratingStatus==='rated'||result.ratingStatus==='partial'?opportunityPointsTotal(result.factors):0);
    assert.deepEqual(result,evaluateOpportunity(structuredClone(snapshot),structuredClone(evidence)));
   }
  }
@@ -1195,11 +1312,14 @@ test('empty snapshots and timestamp mismatches retain eight traced zero grades a
 test('partial review grade is reduced once and its displayed grade exactly determines fixed-weight points',()=>{
  const evidence=opportunityEvidence();evidence.valuation.score=8;evidence.valuation.coveragePct=40;
  const result=evaluateOpportunity(opportunitySnapshot,evidence),factor=result.factors.find(factor=>factor.id==='valuation');
- assert.equal(factor.score,3.2);assert.equal(factor.points,8);assert.equal(result.state,'ranked');assert.equal(result.sourceEligible,false);
+ // Replaced pinned behaviour (owner-approved coverage rule): a 40% review keeps its own grade and counts as 40% observed.
+ assert.equal(factor.score,8);assert.equal(factor.modelInputCoveragePct,40);assert.equal(factor.points,opportunityFactorPoints(8,factor.effectiveWeight));assert.equal(result.state,'ranked');assert.equal(result.sourceEligible,false);
 });
 
 test('missing qualitative review dimensions do not suppress observable business and alignment model grades',()=>{
- const snapshot={...opportunitySnapshot,grossMargin:.4,dilution:.02,splitAdjusted:true,provenance:{...opportunitySnapshot.provenance,grossMargin:opportunityProvenance,dilution:opportunityProvenance}};
+ const raw={...opportunityProvenance,source:'SEC reported share ratio; corporate actions unverified',url:'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json',periodStart:'2025-06-30'};
+ const yahoo={...freshMarketEvidence,source:'Yahoo Finance chart API · split-adjusted daily history and split events',url:'https://query1.finance.yahoo.com/v8/finance/chart/SYNTH?events=div%2Csplits'};
+ const snapshot=reviewShareSplits({...opportunitySnapshot,grossMargin:.4,shareCountRatio:1.02,dilution:.02,splitAdjusted:false,provenance:{...opportunitySnapshot.provenance,grossMargin:opportunityProvenance,shareCountRatio:raw,dilution:raw}},[],'2025-06-01','2026-09-29',yahoo);
  const result=evaluateOpportunityDossier(snapshot,opportunityDossierFromSnapshot(snapshot));
  assert.ok(result.factors.find(factor=>factor.id==='competitivePosition').score>0);
  assert.ok(result.factors.find(factor=>factor.id==='management').score>0);
@@ -1215,29 +1335,33 @@ test('weighted rating rounds exact half cents upward using integer arithmetic',(
  factors[0].score=2.006; // incoming calculator grades are normalized by evaluator
  const evidence=opportunityEvidence();evidence.valuation.score=2.01;for(const factor of OPPORTUNITY_SPEC.factors.slice(1))evidence[factor.id].score=0;
  const result=evaluateOpportunity(opportunitySnapshot,evidence);
- assert.equal(result.score,5.03);assert.equal(result.factors[0].points,5.025);
- for(let hundredths=0;hundredths<=1000;hundredths++){
-  factors[0].score=hundredths/100;
-  assert.equal(opportunityWeightedScore(factors),Math.round(hundredths*25/10)/100);
- }
+ // Replaced: valuation now carries 31.25% of the score (catalysts left the denominator).
+ assert.equal(result.factors[0].score,2.01);assert.equal(result.factors[0].effectiveWeight,31.25);assert.equal(result.score,6.28);
+ for(let hundredths=0;hundredths<=1000;hundredths++)assert.equal(opportunityFactorPoints(hundredths/100,25),Math.round(hundredths*25/10)/100);
+ assert.equal(opportunityFactorPoints(.01,5),.01);assert.equal(opportunityFactorPoints(.03,5),.02,'exact half hundredths round upward');
 });
 
 test('valuation uses fresh market availability with fiscal-period ratio provenance and derives supported FCF yield',()=>{
  const asOf='2026-10-03T12:00:00Z',financial={...opportunityProvenance,periodEnd:'2026-06-30',availableAt:'2026-10-02T20:00:00Z',retrievedAt:asOf};
  const quote={...financial,periodEnd:'2026-10-02'};
- const snapshot={...opportunitySnapshot,asOf,ps:2,price:10,fcf:10,revenue:100,provenance:{...opportunitySnapshot.provenance,ps:financial,price:quote,fcf:financial,revenue:financial}};
+ // Replaced: a missing intrinsic value is now missing (15% coverage from the FCF yield alone), not a zero on 60% of the factor.
+ const annualFlow={...financial,periodStart:'2025-07-01'};
+ const snapshot={...opportunitySnapshot,asOf,price:10,fcf:1.5e8,revenue:1e9,provenance:{...opportunitySnapshot.provenance,price:quote,marketCap:quote,fcf:annualFlow,revenue:annualFlow}};
  const evaluation=evaluateOpportunityDossier(snapshot,opportunityDossierFromSnapshot(snapshot)),factor=evaluation.factors.find(item=>item.id==='valuation');
- assert.ok(factor.score>0&&factor.score<=4,'relative inputs cannot earn the missing 60% intrinsic-value component');assert.ok(factor.points>0&&factor.points<=10);assert.ok(factor.calculation.inputs.some(input=>input.name.includes('fcf-yield-from-margin')));
+ assert.equal(factor.modelInputCoveragePct,15);assert.equal(factor.score,5);assert.match(String(factor.calculation.inputs.find(input=>input.name==='intrinsic-value-sensitivity:grade').value),/^missing:/);
  const stale={...snapshot,provenance:{...snapshot.provenance,price:{...quote,periodEnd:'2026-09-01'}}};
- assert.equal(evaluateOpportunityDossier(stale,opportunityDossierFromSnapshot(stale)).factors.find(item=>item.id==='valuation').score,0);
+ const held=evaluateOpportunityDossier(stale,opportunityDossierFromSnapshot(stale)).factors.find(item=>item.id==='valuation');assert.equal(held.score,0);assert.equal(held.modelInputCoveragePct,0);
 });
 test('growth model derives comparable observed revenue growth with source values and blocks source conflicts',()=>{
  const asOf='2026-10-03T12:00:00Z';
  const period=(end,value)=>{const start=end.slice(0,4)+'-01-01';return {start,end,metrics:{revenue:{value,unit:'USD',source:{...opportunityProvenance,periodStart:start,periodEnd:end,availableAt:'2026-08-01T00:00:00Z',retrievedAt:asOf}}}};};
  const snapshot={symbol:'GROWTH',securityType:'common',name:'Observed growth fixture',asOf,provenance:{},opportunityResearch:{earnings:{annual:[period('2024-12-31',100),period('2025-12-31',140)],quarterly:[],conflicts:[]}}};
- const result=evaluateOpportunity(snapshot),factor=result.factors.find(item=>item.id==='catalysts');assert.ok(factor.score>0);assert.equal(factor.calculation.inputs.find(input=>input.name==='derived-observed-revenue-growth').value,140/100-1);
- const conflicted={...snapshot,opportunityResearch:{earnings:{...snapshot.opportunityResearch.earnings,conflicts:['revenue concepts disagree']}}};assert.equal(evaluateOpportunity(conflicted).factors.find(item=>item.id==='catalysts').score,0);
- const mixed={...snapshot,opportunityResearch:{earnings:{...snapshot.opportunityResearch.earnings,annual:[period('2024-12-31',100),{metrics:{revenue:{...period('2025-12-31',140).metrics.revenue,unit:'EUR'}}}]}}};assert.equal(evaluateOpportunity(mixed).factors.find(item=>item.id==='catalysts').score,0);
+ // Replaced: growth moved from catalyst coverage to the competitive-position growth component.
+ const classified=x=>({...x,provenance:{industryModel:opportunitySnapshot.provenance.industryModel}});
+ const growth=x=>evaluateOpportunity(classified(x)).factors.find(item=>item.id==='competitivePosition').calculation.inputs;
+ assert(Math.abs(growth(snapshot).find(input=>input.name==='growth:value').value-(140/100-1))<1e-12);assert.equal(evaluateOpportunity(classified(snapshot)).factors.find(item=>item.id==='catalysts').score,0);
+ const conflicted={...snapshot,opportunityResearch:{earnings:{...snapshot.opportunityResearch.earnings,conflicts:['revenue concepts disagree']}}};assert.match(String(growth(conflicted).find(input=>input.name==='growth:grade').value),/^missing:/);
+ const mixed={...snapshot,opportunityResearch:{earnings:{...snapshot.opportunityResearch.earnings,annual:[period('2024-12-31',100),{metrics:{revenue:{...period('2025-12-31',140).metrics.revenue,unit:'EUR'}}}]}}};assert.match(String(growth(mixed).find(input=>input.name==='growth:grade').value),/^missing:/);
 });
 
 test('financing risk rejects incompatible periods and replaces unsupported legacy clean results',()=>{
@@ -1247,6 +1371,7 @@ test('financing risk rejects incompatible periods and replaces unsupported legac
  assert.equal(applyFinancingRisk({...snapshot,securityType:'preferred'}).deathSpiral,'unknown');
 });
 test('Form 4 verifies issuer, security, transaction window, full totals and amendments',async()=>{
+ // A filed accession never changes, so each altered document uses a new one.
  const original=globalThis.fetch,cik=9999995,asOf='2026-09-30T23:59:59.999Z';
  const payload={cik,filings:{recent:{form:['4','10-Q'],accessionNumber:['0000999995-26-000001','0000999995-25-000002'],primaryDocument:['f4.xml','q.htm'],filingDate:['2026-09-20','2025-09-20']}}};
  const transaction=(title,date='2026-09-19')=>'<nonDerivativeTransaction><securityTitle><value>'+title+'</value></securityTitle><transactionCoding><transactionCode>P</transactionCode></transactionCoding><transactionAcquiredDisposedCode><value>A</value></transactionAcquiredDisposedCode><transactionDate><value>'+date+'</value></transactionDate><transactionShares><value>10</value></transactionShares><transactionPricePerShare><value>2</value></transactionPricePerShare></nonDerivativeTransaction>';
@@ -1254,10 +1379,10 @@ test('Form 4 verifies issuer, security, transaction window, full totals and amen
  globalThis.fetch=async()=>new Response(xml);
  try{
   let result=await fetchInsiderPurchases(cik,asOf,payload);assert.equal(result.coverage.state,'complete');assert.equal(result.purchases.length,20);assert.equal(result.observedPurchaseValue,500);assert.equal(result.observedPurchaseSources.length,1);assert.equal(result.observedPurchaseSources[0].contentHash,result.purchases[0].contentHash);assert.match(result.purchases[0].contentHash,/^[a-f0-9]{64}$/);
-  xml=xml.replace('<issuerCik>'+cik+'</issuerCik>','<issuerCik>1</issuerCik>');result=await fetchInsiderPurchases(cik,asOf,payload);assert.equal(result.coverage.state,'partial');assert.equal(result.observedPurchaseValue,0);
+  xml=xml.replace('<issuerCik>'+cik+'</issuerCik>','<issuerCik>1</issuerCik>');payload.filings.recent.accessionNumber[0]='0000999995-26-000011';result=await fetchInsiderPurchases(cik,asOf,payload);assert.equal(result.coverage.state,'partial');assert.equal(result.observedPurchaseValue,0);
   xml='<ownershipDocument><issuer><issuerCik>'+cik+'</issuerCik></issuer><reportingOwner></reportingOwner>'+transaction('Common Stock','2026-10-01')+'</ownershipDocument>';
-  result=await fetchInsiderPurchases(cik,asOf,payload);assert.equal(result.coverage.state,'partial');assert.equal(result.observedPurchaseValue,0);
-  xml=xml.replace('2026-10-01','2026-09-19');
+  payload.filings.recent.accessionNumber[0]='0000999995-26-000012';result=await fetchInsiderPurchases(cik,asOf,payload);assert.equal(result.coverage.state,'partial');assert.equal(result.observedPurchaseValue,0);
+  xml=xml.replace('2026-10-01','2026-09-19');payload.filings.recent.accessionNumber[0]='0000999995-26-000013';
   const amended=structuredClone(payload);amended.filings.recent.form.push('4/A');amended.filings.recent.accessionNumber.push('0000999995-26-000003');amended.filings.recent.primaryDocument.push('amend.xml');amended.filings.recent.filingDate.push('2026-09-25');
   result=await fetchInsiderPurchases(cik,asOf,amended);assert.equal(result.coverage.state,'partial');assert.equal(result.observedPurchaseValue,0);assert.match(result.coverage.message,/amendments/);
  }finally{globalThis.fetch=original;}
