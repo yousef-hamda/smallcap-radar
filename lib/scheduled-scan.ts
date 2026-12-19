@@ -20,7 +20,10 @@ export async function scheduledScanTick(now=Date.now(),capacity?:{reusableBytes:
  const active=await db().prepare("SELECT id,lease_until,stage,offset,processed,total,status FROM strategy_runs WHERE strategy_hash=? AND source LIKE 'Bulk Quotes/%' AND status IN ('running','partial') AND stage<13 ORDER BY updated_at DESC,created_at DESC LIMIT 1").bind(currentHash()).first() as any;
  // Finish the newest completed scan's ratings first, even while a newer scan is
  // active: otherwise they stay half calculated until that scan ends.
- const candidate=await db().prepare("SELECT r.id,v.revision,v.rubric_hash,COALESCE(rv.revision,0) AS current_revision FROM strategy_runs r LEFT JOIN opportunity_rank_versions v ON v.run_id=r.id LEFT JOIN opportunity_rating_versions rv ON rv.run_id=r.id WHERE r.status IN ('complete','partial') AND (r.stage>=13 OR r.source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) AND NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=r.id AND j.phase='failed' AND j.rubric_hash=? AND j.expected_revision=COALESCE(rv.revision,0)) ORDER BY CASE WHEN r.source LIKE '%· full' THEN 0 ELSE 1 END,r.updated_at DESC,r.created_at DESC LIMIT 1").bind(opportunitySpecHash()).first() as any;
+ // Only runs measured under the current method: an older run lacks inputs the
+ // current rubric needs, and re-rating it would replace the list shown (kept,
+ // marked previous method) with a mostly unrated one.
+ const candidate=await db().prepare("SELECT r.id,v.revision,v.rubric_hash,COALESCE(rv.revision,0) AS current_revision FROM strategy_runs r LEFT JOIN opportunity_rank_versions v ON v.run_id=r.id LEFT JOIN opportunity_rating_versions rv ON rv.run_id=r.id WHERE r.strategy_hash=? AND r.status IN ('complete','partial') AND (r.stage>=13 OR r.source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) AND NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=r.id AND j.phase='failed' AND j.rubric_hash=? AND j.expected_revision=COALESCE(rv.revision,0)) ORDER BY CASE WHEN r.source LIKE '%· full' THEN 0 ELSE 1 END,r.updated_at DESC,r.created_at DESC LIMIT 1").bind(currentHash(),opportunitySpecHash()).first() as any;
  if(candidate&&(!candidate.rubric_hash||candidate.rubric_hash!==opportunitySpecHash()||Number(candidate.revision)!==Number(candidate.current_revision))){
   // Slices run back to back for a few seconds: one 80-row slice per two-second
   // tick left a whole run's ratings half calculated for many minutes.
@@ -53,6 +56,9 @@ export async function scheduledScanTick(now=Date.now(),capacity?:{reusableBytes:
   const availableBytes=(capacity?.reusableBytes??0)+(capacity?.filesystemFreeBytes??0);
   if(maintenance?.more&&availableBytes<512*1024*1024)return {maintenance};
   if(capacity&&(availableBytes<512*1024*1024||capacity.filesystemFreeBytes<512*1024*1024))return {maintenance,pausedForCapacity:true};
+  // Keyed by the current method: after a rubric change no run matches, so one
+  // full scan starts at once however recent the last one was. That scan then
+  // matches, so the usual 24 h (30 min after a failure) wait applies again.
   const latest=await db().prepare("SELECT id,created_at,updated_at,status FROM strategy_runs WHERE strategy_hash=? AND status IN ('complete','partial','failed') AND source LIKE 'Bulk Quotes/%' AND source LIKE '%· full' ORDER BY updated_at DESC,created_at DESC LIMIT 1").bind(currentHash()).first() as any;
   const refreshDelay=latest?.status==='failed'?30*60_000:24*60*60_000;
   if(latest&&now-Date.parse(latest.updated_at||latest.created_at)<refreshDelay)return {...(maintenance?{maintenance}:{}),idle:true,nextDueAt:new Date(Date.parse(latest.updated_at||latest.created_at)+refreshDelay).toISOString()};

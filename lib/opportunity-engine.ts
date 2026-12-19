@@ -153,7 +153,7 @@ function hasMaterialReviewedCatalyst(factor: OpportunityEvaluation['factors'][nu
   return !!factor?.complete && materialReviewedCatalystScore(factor, asOf, horizonMonths) !== null;
 }
 
-function marketWeekdayAge(availableAt: string, asOf: string) {
+export function marketWeekdayAge(availableAt: string, asOf: string) {
   const start = Date.parse(availableAt);
   const end = Date.parse(asOf);
   if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return Number.POSITIVE_INFINITY;
@@ -477,3 +477,18 @@ export function isCurrentOpportunityEvaluation(value: unknown): value is Opportu
 }
 
 export function opportunitySnapshotHash(snapshot: Snapshot) { const stable={...snapshot};delete stable.peerReplayCandidates;return evaluationFingerprint(stable); }
+
+/** Publication floor input: of the run's common shares of operating companies
+ * whose price was fresh at the cutoff (by its date: market-data rights do not
+ * matter here), how many are rated or partial. */
+export function releaseRatedShare(rows: ReadonlyArray<{ securityType?: unknown; businessKind?: unknown; ratingStatus?: unknown; price?: unknown; priceAvailableAt?: unknown }>, cutoff: string) {
+  let total = 0, scored = 0;
+  for (const row of rows) {
+    if (row.securityType !== 'common' || row.businessKind !== 'operating') continue;
+    if (typeof row.price !== 'number' || !(row.price > 0) || typeof row.priceAvailableAt !== 'string') continue;
+    if (marketWeekdayAge(row.priceAvailableAt, cutoff) > OPPORTUNITY_SPEC.quoteFreshnessMarketDays) continue;
+    total += 1;
+    if (row.ratingStatus === 'rated' || row.ratingStatus === 'partial') scored += 1;
+  }
+  return { total, scored, share: total ? scored / total : 0 };
+}

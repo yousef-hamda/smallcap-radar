@@ -128,8 +128,10 @@ export async function maintainHistoricalStorage(limit=50){
  if(oldDiagnostics.length)await d.batch(oldDiagnostics.map(row=>d.prepare('DELETE FROM diag WHERE rowid=?').bind(row.rowId)));
  const peerCleanupLimit=Math.min(2000,Math.max(100,boundedLimit*80));
  // Working rows of a job that ended or was replaced. Saved industry
- // distributions stay while their job (complete included) is current, since a
- // published rating replays from them; a failed or replaced job leaves them.
+ // distributions stay while their generation is the job's current one
+ // (complete included), since a published rating replays from them. Once a
+ // new generation starts they are removed even before it publishes: the old
+ // release is unreadable from then on (409), so nothing replays them.
  const ACTIVE="j.phase NOT IN ('complete','failed')",KEPT="j.phase<>'failed'";
  const orphanTables=[['opportunity_peer_candidates',ACTIVE],['opportunity_peer_observations',ACTIVE],['opportunity_issuer_listing_counts',ACTIVE],['opportunity_industry_issuers',ACTIVE],['opportunity_industry_distributions',KEPT]] as const;
  const orphan=(table:string,live:string)=>`SELECT c.rowid FROM ${table} c WHERE NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=c.run_id AND j.generation=c.generation AND ${live}) ORDER BY c.rowid LIMIT ?`;

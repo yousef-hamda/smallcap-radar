@@ -43,7 +43,10 @@ export function freshQuoteShare(companies:any[],now:string|number){
 /** Copy only strictly newer, dated quote fields into an existing snapshot. The
  * older value keeps its own source date when no newer observation exists. */
 export function applyNewerQuotes(prior:Snapshot,company:any,observedAt:string):Snapshot{
- const current=preliminarySnapshot(company,undefined,observedAt),snapshot:Snapshot={...prior,asOf:observedAt,provenance:{...prior.provenance}};
+ // A refresh is a new capture: its clock is the refresh time, and an earlier
+ // rating cutoff's record of the old capture time no longer applies.
+ const {acquiredAt:_previousCapture,...unrated}=prior;void _previousCapture;
+ const current=preliminarySnapshot(company,undefined,observedAt),snapshot:Snapshot={...unrated,asOf:observedAt,provenance:{...prior.provenance}};
  const validUrl=(url:string|undefined)=>{try{return new URL(url??'').protocol==='https:';}catch{return false;}};
  const issues=(snapshot.dataIssues??[]).filter(issue=>!issue.startsWith(STALE_PRICE_ISSUE));
  for(const field of QUOTE_FIELDS){

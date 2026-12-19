@@ -372,3 +372,25 @@ test('one run cutoff: the latest row clock, applied forward only, with the acqui
  assert.equal(atRunCutoff(moved,'2026-10-01T05:00:00.000Z'),moved,'a row at the cutoff is unchanged');
  assert.throws(()=>atRunCutoff(row,'2026-09-30T00:00:00Z'),'a row newer than the cutoff is never moved back');
 });
+
+test('run capture span: days between the first and last row capture; unreadable times fail',async()=>{
+ const {runCaptureSpan,MAX_RUN_CAPTURE_SPAN_DAYS,RunCutoffError}=await import('../../.test-build/industry-grades.mjs');
+ const {OPPORTUNITY_SPEC}=await import('../../.test-build/opportunity-spec.mjs');
+ assert.equal(OPPORTUNITY_SPEC.maxRunCaptureSpanDays,MAX_RUN_CAPTURE_SPAN_DAYS);
+ assert.deepEqual(runCaptureSpan(['2026-10-01T00:00:00Z','2026-10-08T12:00:00Z','2026-10-03T00:00:00Z']),{days:7.5,first:'2026-10-01T00:00:00.000Z',last:'2026-10-08T12:00:00.000Z'});
+ assert.equal(runCaptureSpan([]).days,0);
+ assert.throws(()=>runCaptureSpan(['2026-10-01T00:00:00Z',null]),RunCutoffError);
+});
+
+test('publication floor counts priced common operating shares by quote date, whatever the quote rights',async()=>{
+ const {releaseRatedShare}=await import('../../.test-build/opportunity-engine.mjs');
+ const cutoff='2026-12-19T01:30:00.000Z',fresh='2026-12-18T21:00:00.000Z';
+ const row=(over)=>({securityType:'common',businessKind:'operating',ratingStatus:'rated',price:10,priceAvailableAt:fresh,...over});
+ const result=releaseRatedShare([
+  row({}),row({ratingStatus:'partial'}),row({ratingStatus:'insufficient'}),row({ratingStatus:'insufficient'}),
+  row({priceAvailableAt:'2026-12-01T21:00:00.000Z'}),// stale quote: not counted
+  row({securityType:'warrant'}),row({businessKind:'bank'}),row({price:null}),row({priceAvailableAt:undefined}),
+ ],cutoff);
+ assert.deepEqual(result,{total:4,scored:2,share:0.5});
+ assert.deepEqual(releaseRatedShare([],cutoff),{total:0,scored:0,share:0});
+});
