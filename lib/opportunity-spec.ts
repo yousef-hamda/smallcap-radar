@@ -40,6 +40,9 @@ export const OPPORTUNITY_SPEC = {
   // count only with evidence available at that cutoff. A live company profile
   // is rated at its own clock and has no industry position.
   evaluationCutoff: 'latest-row-clock-of-run' as const,
+  // A run whose rows were captured more than this many days apart is refused:
+  // not published, and readers keep the previous list.
+  maxRunCaptureSpanDays: 7,
   // Digital assets at or above this share of total assets: no company model
   // fits, so the listing has no score (status insufficient, reason shown).
   assetHoldingShare: 0.5,

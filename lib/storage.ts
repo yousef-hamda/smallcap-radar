@@ -10,7 +10,7 @@ import {evaluateOpportunityDossier,opportunityDossierFromSnapshot} from './oppor
 import {OPPORTUNITY_SPEC,opportunitySpecHash} from './opportunity-spec';
 import {secUserAgentCacheVersion} from './sec-user-agent';
 import {industryObservation} from './opportunity-metrics';
-import {atRunCutoff,runEvaluationCutoff,buildIndustryContext,buildIndustryDistributions,industryKeys,industryPartition,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS,type IndustryDistribution,type IndustryObservation} from './industry-grades';
+import {atRunCutoff,runCaptureSpan,runEvaluationCutoff,MAX_RUN_CAPTURE_SPAN_DAYS,RunCutoffError,buildIndustryContext,buildIndustryDistributions,industryKeys,industryPartition,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS,type IndustryDistribution,type IndustryObservation} from './industry-grades';
 import {alignSnapshotFinancials,commonEquityListing} from './financial-integrity';
 /** Exactly what the evaluation reads, so pass 1 and grading see the same ratios. */
 const ratingInput=(snapshot:Snapshot)=>applyFinancingRisk(alignSnapshotFinancials(snapshot));
@@ -333,9 +333,9 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
  // result set with its still-enriching (and therefore often empty) rows.
  // Prefer the newest completed/partial market run; only fall back to running
  // when no finished result exists yet (first-ever scan).
- const finished=await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).first();
+ const finished=await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) AND ${refusedRunSql} ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).bind(opportunitySpecHash()).first();
  const running=await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs WHERE status='running' AND processed>0 AND strategy_hash=? ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).bind(currentHash()).first();
- const fallback=finished?null:await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).first();
+ const fallback=finished?null:await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) AND ${refusedRunSql} ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).bind(opportunitySpecHash()).first();
  const pinned=options.runId?await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs WHERE id=? AND status IN ('complete','partial') AND (stage>=13 OR source='import')`).bind(options.runId).first():null;
  if(options.runId&&!pinned)throw Object.assign(Error('جولة التقييم المطلوبة غير متاحة كنسخة مكتملة.'),{status:409});
  // Keep showing the last published ratings while a newer finished scan is still
@@ -504,13 +504,24 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
  const value={release,run:active?{...active,stale}:null,dataRunId:latest?.id,dataRun:latest?{...latest,stale}:null,snapshots:pageRows.map((r:any,index:number)=>cards[index]?.snapshot??compact(r.payload)),storedEvaluations:evaluatedRows,rankPositions:pageRows.map((row:any)=>row.rank_position??null),favorites:fav.map((r:any)=>r.symbol),portfolioCount,coverage,aggregatesReady,summary:{total:exactRowCount,ratings,sortedCount:exactRowCount,missingFactorScores:summaryRow?Number(summaryRow.missingFactorScores||0):latest?null:0,missingFinalGrades:summaryRow?Number(summaryRow.missingFinalGrades||0):latest?null:0,opportunityRanked:summaryRow?Number(summaryRow.opportunityRanked||0):latest?null:0,opportunityNeedsResearch:summaryRow?Number(summaryRow.opportunityNeedsResearch||0):latest?null:0,opportunityExcluded:summaryRow?Number(summaryRow.opportunityExcluded||0):latest?null:0,opportunityWithEvidence:summaryRow?Number(summaryRow.opportunityWithEvidence||0):latest?null:0,opportunityFactorIncomplete:summaryRow?.opportunityFactorIncomplete??null,opportunityEligibilityBlockers:summaryRow?.opportunityEligibilityBlockers??null,stale},page:{strategy,limit,offset,hasMore:rows.length>limit}};
  if(aggregatesReady)rememberState(cacheKey,value);return value;}
 export async function readAudit(){await ensureSchema();const d=db();const latest=await d.prepare("SELECT * FROM strategy_runs WHERE status IN ('complete','partial') ORDER BY created_at DESC LIMIT 1").first() as any;const logs=latest?(await d.prepare('SELECT stage,created_at,message FROM diag WHERE run_id=? ORDER BY created_at DESC LIMIT 500').bind(latest.id).all()).results:[];const state=await readState({strategy:'opportunity',opportunityState:'all',limit:1});return {strategyHash:currentHash(),opportunitySpecHash:opportunitySpecHash(),run:state.run,dataRun:state.dataRun,summary:state.summary,favorites:state.favorites,logs};}
-export function insertSnapshot(runId:string,s:Snapshot){invalidateStateCache();const reviewed=applyFinancingRisk(alignSnapshotFinancials(s));return db().prepare('INSERT OR REPLACE INTO fundamental_snapshots(id,run_id,symbol,as_of,payload,evaluation) VALUES (?,?,?,?,?,?)').bind(`${runId}:${s.symbol}`,runId,s.symbol,reviewed.asOf,JSON.stringify(reviewed),JSON.stringify({opportunity:evaluateSnapshotOpportunity(reviewed)}));}
+/** A written row's clock is its capture time. A row that was rated at an
+ * earlier run's cutoff goes back to the time its data was captured. */
+function capturedRow(s:Snapshot):Snapshot{if(!s.acquiredAt)return s;const {acquiredAt,...row}=s;return {...row,asOf:acquiredAt};}
+export function insertSnapshot(runId:string,input:Snapshot){invalidateStateCache();const s=capturedRow(input),reviewed=applyFinancingRisk(alignSnapshotFinancials(s));return db().prepare('INSERT OR REPLACE INTO fundamental_snapshots(id,run_id,symbol,as_of,payload,evaluation) VALUES (?,?,?,?,?,?)').bind(`${runId}:${s.symbol}`,runId,s.symbol,reviewed.asOf,JSON.stringify(reviewed),JSON.stringify({opportunity:evaluateSnapshotOpportunity(reviewed)}));}
 export async function createRun(source:string,total=0,universe:any[]=[],status='running'){await ensureSchema();invalidateStateCache();const id=crypto.randomUUID(),now=new Date().toISOString();await db().prepare('INSERT INTO strategy_runs (id,created_at,updated_at,status,source,total,universe,strategy_hash) VALUES(?,?,?,?,?,?,?,?)').bind(id,now,now,status,source,total,JSON.stringify(universe),currentHash()).run();return id;}
 export async function log(runId:string,stage:string,message:string){await db().prepare('INSERT INTO diag(id,run_id,stage,created_at,message) VALUES(?,?,?,?,?)').bind(crypto.randomUUID(),runId,stage,new Date().toISOString(),message).run()}
 
 
 const evaluationBatchLimit=100;
-function pendingEvaluationError(runId:string,progress?:any){const failed=progress?.phase==='failed';return Object.assign(Error(failed?'تعذّر تجهيز نسخة التقييم المحفوظة؛ يلزم فحص مصدر اللقطة المؤرشفة.':'التقييم قيد التجهيز؛ حاول مجددًا بعد قليل.'),{status:failed?503:409,code:failed?'evaluation_failed':'evaluation_pending',runId,phase:progress?.phase??'pending',cursor:progress?.cursor??''});}
+const CAPTURE_SPAN_ERROR='capture-span:';
+/** A run refused for its capture span: readers skip it and keep the previous list. */
+const refusedRunSql="NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=r.id AND j.phase='failed' AND j.rubric_hash=? AND j.error LIKE 'capture-span:%')";
+function pendingEvaluationError(runId:string,progress?:any){
+ if(progress?.phase==='failed'&&String(progress?.error??'').startsWith(CAPTURE_SPAN_ERROR)){
+  const days=String(progress.error).match(/captured ([\d.]+) days apart/)?.[1];
+  return Object.assign(Error(`لم تُنشر تقييمات هذه الجولة: التُقطت بيانات صفوفها على مدى ${days??'أكثر من 7'} يومًا، وهذا أطول من أن تُقيَّم عند لحظة واحدة. تبقى القائمة المنشورة السابقة.`),{status:409,code:'evaluation_refused',runId,phase:'failed',cursor:''});
+ }
+ if(progress?.phase==='failed'&&String(progress?.error??'').startsWith('Run clock invalid:'))return Object.assign(Error('لم تُنشر تقييمات هذه الجولة: تاريخ التقاط بعض صفوفها غير صالح.'),{status:503,code:'evaluation_failed',runId,phase:'failed',cursor:''});const failed=progress?.phase==='failed';return Object.assign(Error(failed?'تعذّر تجهيز نسخة التقييم المحفوظة؛ يلزم فحص مصدر اللقطة المؤرشفة.':'التقييم قيد التجهيز؛ حاول مجددًا بعد قليل.'),{status:failed?503:409,code:failed?'evaluation_failed':'evaluation_pending',runId,phase:progress?.phase??'pending',cursor:progress?.cursor??''});}
 async function currentEvaluationRelease(runId:string){
  return db().prepare('SELECT v.revision,v.rubric_hash,COALESCE(r.revision,0) AS current_revision FROM opportunity_rank_versions v LEFT JOIN opportunity_rating_versions r ON r.run_id=v.run_id WHERE v.run_id=?').bind(runId).first() as Promise<any>;
 }
@@ -540,8 +551,9 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
   if(job.rubric_hash!==rubric||Number(job.expected_revision)!==actualRevision){
    const generation=crypto.randomUUID();
    await d.prepare("UPDATE opportunity_evaluation_jobs SET generation=?,input_revision=?,expected_revision=?,rubric_hash=?,phase='cutoff',cursor='',cutoff='',batch_token='' WHERE run_id=? AND owner=?").bind(generation,actualRevision,actualRevision,rubric,runId,owner).run();
-   // Issuer observations of an abandoned generation are never read again. The
-   // distributions stay until the next publish: the list still shown was graded on them.
+   // Issuer observations of an abandoned generation are never read again.
+   // Its distributions are removed by the next publish, or earlier by
+   // maintenance; the old release is unreadable once this generation starts.
    await d.prepare('DELETE FROM opportunity_industry_issuers WHERE run_id=? AND generation<>?').bind(runId,generation).run();
    job={...job,generation,input_revision:actualRevision,expected_revision:actualRevision,rubric_hash:rubric,phase:'cutoff',cursor:'',cutoff:''};
   }
@@ -554,8 +566,17 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
   if(phase==='cutoff'){
    // One clock for the whole run, taken from its rows once acquisition has
    // written them (a later row raises the revision and restarts the job).
-   const clocks=((await d.prepare("SELECT json_extract(payload,'$.asOf') AS asOf FROM fundamental_snapshots WHERE run_id=?").bind(runId).all()).results as any[]).map(row=>row.asOf);
-   const value=runEvaluationCutoff(clocks,new Date(now).toISOString());
+   const clocks=(await d.prepare("SELECT json_extract(payload,'$.asOf') AS asOf,json_extract(payload,'$.acquiredAt') AS acquiredAt FROM fundamental_snapshots WHERE run_id=?").bind(runId).all()).results as any[];
+   const value=runEvaluationCutoff(clocks.map(row=>row.asOf),new Date(now).toISOString()),span=runCaptureSpan(clocks.map(row=>row.acquiredAt??row.asOf));
+   // Rows captured more than a week apart are not one point in time. Rated at
+   // one cutoff, most of them would lose their prices as stale, so the run is
+   // refused: it is never published and readers keep the previous list.
+   if(span.days>MAX_RUN_CAPTURE_SPAN_DAYS){
+    const reason=`${CAPTURE_SPAN_ERROR} rows were captured ${span.days.toFixed(1)} days apart (${span.first} to ${span.last}); the limit is ${MAX_RUN_CAPTURE_SPAN_DAYS} days`;
+    await d.batch([gate,gated("UPDATE opportunity_evaluation_jobs SET phase='failed',error=?,cursor='',owner='',lease_until=0,batch_token='' WHERE run_id=? AND generation=? AND owner=? AND batch_token=?",[reason])]);
+    await log(runId,'opportunity-evaluation',`Not published: ${reason}.`);invalidateStateCache();
+    return {runId,done:false,busy:false,failed:true,phase:'failed',cursor:''};
+   }
    await d.batch([gate,gated("UPDATE opportunity_evaluation_jobs SET cutoff=? WHERE run_id=? AND generation=? AND owner=? AND batch_token=?",[value]),checkpoint('peers','')]);
   }else if(phase==='peers'){
    const rows=(await d.prepare('SELECT id,symbol,payload,evaluation FROM fundamental_snapshots WHERE run_id=? AND symbol>? ORDER BY symbol COLLATE BINARY ASC LIMIT ?').bind(runId,cursor,Math.min(size,98)).all()).results as any[];
@@ -663,8 +684,12 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
   return {runId,done:false,busy:false,phase:String(updated.phase),cursor:String(updated.cursor??'')};
  }catch(error){
   const message=error instanceof Error?error.message:String(error),malformed=error instanceof SyntaxError||message.includes('Historical source archive is missing')||message.includes('incorrect header check')||message.includes('unexpected end of file');
-  if(malformed){
-   await d.prepare("UPDATE opportunity_evaluation_jobs SET phase='failed',error=?,owner='',lease_until=0,batch_token='' WHERE run_id=? AND owner=?").bind('Source snapshot or archive is malformed or unavailable',runId,owner).run();
+  // A row clock that cannot be read fails the job visibly, rather than being
+  // retried on every tick behind an endless "pending".
+  const badClock=error instanceof RunCutoffError;
+  if(malformed||badClock){
+   await d.prepare("UPDATE opportunity_evaluation_jobs SET phase='failed',error=?,owner='',lease_until=0,batch_token='' WHERE run_id=? AND owner=?").bind(badClock?`Run clock invalid: ${message}`:'Source snapshot or archive is malformed or unavailable',runId,owner).run();
+   if(badClock)await log(runId,'opportunity-evaluation',`Not published: ${message}.`);
    return {runId,done:false,busy:false,failed:true,phase:'failed',cursor:String((await d.prepare('SELECT cursor FROM opportunity_evaluation_jobs WHERE run_id=?').bind(runId).first() as any)?.cursor??'')};
   }
   throw error;

@@ -116,12 +116,22 @@ export function industryGrade(context:IndustryContext|undefined,family:PeerFamil
  return {grade:5+(raw-5)*item.count/(item.count+PEER_SHRINK_ISSUERS),count:item.count,level:item.level};
 }
 
-/** The latest row clock of a run. Each row's evidence is no later than its own
- * clock, so nothing any row holds is after this time. */
-/** Shared by storage (scan list and early list) and the replay script. */
+/** A row clock that cannot be read, or a row newer than its run's cutoff:
+ * storage marks the evaluation job failed with this message. */
+export class RunCutoffError extends Error{constructor(message:string){super(message);this.name='RunCutoffError';}}
+/** Rows captured further apart than this are not one point in time: rating
+ * them at one cutoff would judge most of them on stale prices. */
+export const MAX_RUN_CAPTURE_SPAN_DAYS=7;
+
+/** The latest row clock of a run. A row's stored evidence can carry a stated
+ * time after its clock (a history bar stamped at that day's close, or evidence
+ * attached by a later stage); at its own clock such evidence was refused as
+ * future evidence, and at the cutoff the same age rules apply again, so the
+ * cutoff never admits anything retrieved after it.
+ * Shared by storage (scan list and early list) and the replay script. */
 export function runEvaluationCutoff(asOfValues:readonly unknown[],fallback:string):string{
  const times=asOfValues.map(value=>typeof value==='string'?Date.parse(value):NaN);
- if(times.some(time=>!Number.isFinite(time)))throw Error('A run row has no valid asOf; the run cutoff cannot be set');
+ if(times.some(time=>!Number.isFinite(time)))throw new RunCutoffError(`${times.filter(time=>!Number.isFinite(time)).length} row(s) have no valid clock (asOf); the run cutoff cannot be set`);
  if(!times.length)return fallback;
  // The latest row's own text, so rows already at the cutoff are unchanged;
  // equal instants written differently resolve to the first in sort order.
@@ -133,6 +143,16 @@ export function runEvaluationCutoff(asOfValues:readonly unknown[],fallback:strin
  * row's own acquisition time is kept beside it. */
 export function atRunCutoff(snapshot:Snapshot,cutoff:string):Snapshot{
  if(!cutoff||snapshot.asOf===cutoff)return snapshot;
- if(!(Date.parse(snapshot.asOf)<=Date.parse(cutoff)))throw Error(`Row ${snapshot.symbol} is newer than its run cutoff`);
+ if(!(Date.parse(snapshot.asOf)<=Date.parse(cutoff)))throw new RunCutoffError(`row ${snapshot.symbol} has clock ${snapshot.asOf}, newer than its run cutoff ${cutoff}`);
  return {...snapshot,acquiredAt:snapshot.acquiredAt??snapshot.asOf,asOf:cutoff};
+}
+
+/** First and last capture time of a run's rows (acquiredAt, else asOf) and
+ * the days between them. */
+export function runCaptureSpan(captureTimes:readonly unknown[]):{days:number;first:string;last:string}{
+ const times=captureTimes.map(value=>typeof value==='string'?Date.parse(value):NaN);
+ if(times.some(time=>!Number.isFinite(time)))throw new RunCutoffError(`${times.filter(time=>!Number.isFinite(time)).length} row(s) have no valid capture time; the run cutoff cannot be set`);
+ if(!times.length)return {days:0,first:'',last:''};
+ const first=Math.min(...times),last=Math.max(...times);
+ return {days:(last-first)/86_400_000,first:new Date(first).toISOString(),last:new Date(last).toISOString()};
 }

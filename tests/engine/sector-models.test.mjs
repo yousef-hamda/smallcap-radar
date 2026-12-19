@@ -372,3 +372,12 @@ test('one run cutoff: the latest row clock, applied forward only, with the acqui
  assert.equal(atRunCutoff(moved,'2026-10-01T05:00:00.000Z'),moved,'a row at the cutoff is unchanged');
  assert.throws(()=>atRunCutoff(row,'2026-09-30T00:00:00Z'),'a row newer than the cutoff is never moved back');
 });
+
+test('run capture span: days between the first and last row capture; unreadable times fail',async()=>{
+ const {runCaptureSpan,MAX_RUN_CAPTURE_SPAN_DAYS,RunCutoffError}=await import('../../.test-build/industry-grades.mjs');
+ const {OPPORTUNITY_SPEC}=await import('../../.test-build/opportunity-spec.mjs');
+ assert.equal(OPPORTUNITY_SPEC.maxRunCaptureSpanDays,MAX_RUN_CAPTURE_SPAN_DAYS);
+ assert.deepEqual(runCaptureSpan(['2026-10-01T00:00:00Z','2026-10-08T12:00:00Z','2026-10-03T00:00:00Z']),{days:7.5,first:'2026-10-01T00:00:00.000Z',last:'2026-10-08T12:00:00.000Z'});
+ assert.equal(runCaptureSpan([]).days,0);
+ assert.throws(()=>runCaptureSpan(['2026-10-01T00:00:00Z',null]),RunCutoffError);
+});
