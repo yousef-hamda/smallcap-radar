@@ -87,6 +87,12 @@ test('future evidence is excluded',()=>{const s={...base,provenance:{...base.pro
 test('missing research and source conflict never final ranks',()=>{const r=evaluateStrategy('core',{...base,confidence:'D',sourceConflicts:['Revenue disagreement']});assert.equal(r.finalRanked,false);assert.equal(r.checks.find(c=>c.id==='conflict').status,'UNKNOWN')});
 test('same data and spec yield identical result and stable hash',()=>{assert.deepEqual(evaluateStrategy('core',base),evaluateStrategy('core',structuredClone(base)));assert.notEqual(specHash('core'),specHash('bounce'))});
 test('split does not create dilution',()=>assert.equal(splitAdjustedDilution(200,100,2),0));
+test('daily history keeps a session close once it is final at 21:00 UTC',()=>{
+ const t=Date.parse('2026-12-18T14:30:00Z')/1000,prior=t-86400;
+ const payload={chart:{result:[{timestamp:[prior,t],indicators:{quote:[{close:[13.07,13.5],low:[12.9,13.1]}]}}]}};
+ assert.deepEqual(parseYahooDaily(payload,'2026-12-18T22:07:20Z').history.map(r=>r.date),['2026-12-17','2026-12-18']);
+ assert.deepEqual(parseYahooDaily(payload,'2026-12-18T20:59:00Z').history.map(r=>r.date),['2026-12-17']);
+});
 test('daily history ignores dividends, incomplete sessions, invalid and duplicate bars',()=>{
  const t=Date.parse('2026-08-28T13:30:00Z')/1000;
  const result=parseYahooDaily({chart:{result:[{timestamp:[t,t,t+86400,NaN,t+86400*4],indicators:{quote:[{close:[10,12,null,40,99],low:[9,11,null,38,90]}],adjclose:[{adjclose:[5,6,null,20,50]}]}}]}},'2026-09-01T15:00:00Z');

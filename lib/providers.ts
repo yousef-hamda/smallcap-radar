@@ -668,7 +668,10 @@ export function parseYahooDaily(payload:any,asOf=new Date().toISOString()){
   // Daily quote OHLC is split-adjusted. adjclose additionally adjusts cash
   // dividends and must not be mixed with the current price/52-week range.
   const close=numeric(quote.close?.[index]);
-  if(close==null||close<=0||Date.parse(`${date}T23:59:59Z`)>cutoff)continue;
+  // A session's close is final at 21:00 UTC (16:00 New York in winter, an hour
+  // after the close in summer), the same rule as cleanHistory and the bulk quote.
+  // Waiting for 23:59 UTC dropped the day's close from every evening scan.
+  if(close==null||close<=0||Date.parse(`${date}T21:00:00Z`)>cutoff)continue;
   const priceValue=(field:string)=>{const n=numeric(quote[field]?.[index]);return n!=null&&n>0?n:undefined};
   const volume=numeric(quote.volume?.[index]);
   let open=priceValue('open'),high=priceValue('high'),low=priceValue('low');
@@ -687,7 +690,8 @@ export function parseYahooDaily(payload:any,asOf=new Date().toISOString()){
   const milliseconds=event.date*1000;
   if(!Number.isFinite(event.date)||!Number.isFinite(milliseconds)||Math.abs(milliseconds)>8.64e15||!Number.isFinite(factor)||factor<=0){validEvents=false;continue;}
   const date=new Date(milliseconds).toISOString().slice(0,10);
-  if(Date.parse(`${date}T23:59:59Z`)>cutoff)continue;
+  // Same 21:00 UTC rule as the bars: a bar kept for this date is already split-adjusted.
+  if(Date.parse(`${date}T21:00:00Z`)>cutoff)continue;
   splits.push({date,factor});
  }
  return {history,splits:validEvents?splits.sort((a,b)=>a.date.localeCompare(b.date)):null};
