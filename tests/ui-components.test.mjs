@@ -169,7 +169,7 @@ test('radar displays numeric research scores, original ranks and separate sessio
  assert.match(source,/<RatingScore evaluation=\{e\}/);assert.doesNotMatch(source,/e\.score\b/,'a raw score is never shown directly');
  assert.match(source,/rank:payload\.rankPositions\?\.\[index\]/);
  assert.match(source,/سهمًا لها درجة/);assert.match(source,/coverageText\(e\)/);assert.match(source,/مراجعة المصادر \{e\.coveragePct\.toFixed\(0\)\}%/);
- assert.match(source,/تغير آخر جلسة/);assert.match(source,/لقطة البيانات <time dir="ltr">\{day\(s\.asOf\)\}/);
+ assert.match(source,/تغير آخر جلسة/);assert.match(source,/لقطة البيانات <time dir="ltr">\{day\(snapshotDate\(s\)\)\}/);
  assert.match(storage,/ROW_NUMBER\(\) OVER/);assert.match(storage,/symbol COLLATE BINARY ASC/);
  assert.match(storage,/ensureRunEvaluations/);
 });
@@ -741,4 +741,22 @@ test('a listing without a score prints no factor points or grades, in the sheet 
  assert.doesNotMatch(report,/معلومة غير مؤكدة'/,'only catalysts are called unconfirmed, through the shared helper');
  assert.match(sheet,/standing=factorStanding\(opportunityEvaluation,f\)/);assert.match(sheet,/\{standing\.grade\?\?'خارج الدرجة'\}/);
  for(const source of [report,sheet])assert.doesNotMatch(source,/\$\{f(actor)?\.score\.toFixed\(2\)\} \/ 10/,'factor grades are printed only through factorStanding');
+});
+
+test('each listing shows its own data date, the run cutoff apart, and a calm note for a release rated under the previous method',async()=>{
+ const {snapshotDate,PreviousMethodNote,PREVIOUS_METHOD_NOTE}=await vite.ssrLoadModule('/app/rating-display.tsx');
+ assert.equal(snapshotDate({asOf:'2026-12-18T21:00:00Z',acquiredAt:'2026-12-15T14:00:00Z'}),'2026-12-15T14:00:00Z');
+ assert.equal(snapshotDate({asOf:'2026-12-18T21:00:00Z'}),'2026-12-18T21:00:00Z','rows saved before acquiredAt fall back to asOf');
+ // The note appears only for an explicit flag, never for a missing or false one.
+ for(const release of [undefined,null,{},{previousMethod:false}])assert.equal(renderToStaticMarkup(React.createElement(PreviousMethodNote,{release})),'');
+ const html=renderToStaticMarkup(React.createElement(PreviousMethodNote,{release:{previousMethod:true,rubricVersion:'opportunity-v7'}}));
+ assert.match(html,/class="method-note"/);assert.match(html,/role="note"/);assert.ok(html.includes(PREVIOUS_METHOD_NOTE));assert.match(html,/الطريقة السابقة/);assert.match(html,/بعد الفحص الكامل التالي/);assert.match(html,/opportunity-v7/);
+ assert.doesNotMatch(html,/role="alert"|warning|error/,'the note is calm, not an alarm');
+ const [page,sheet,report,route,css]=await Promise.all(['app/page.tsx','app/company-sheet.tsx','app/scan-report.tsx','app/api/scan-report/route.ts','app/globals.css'].map(file=>readFile(path.join(root,file),'utf8')));
+ const noteCss=css.match(/\.method-note\{[^}]*\}/)[0];assert.doesNotMatch(noteCss,/--red|--yellow|#/,'no alarm colours or raw hex');
+ assert.match(page,/<PreviousMethodNote release=\{data\?\.release\}\/>/);assert.match(page,/<CompanySheet snapshot=\{selected\} release=\{data\?\.release\}/);assert.match(page,/حدّ التقييم <time dir="ltr">\{day\(s\.asOf\)\}/);
+ assert.equal(sheet.match(/<PreviousMethodNote release=\{release\}\/>/g)?.length,2,'both the card preview and the full file carry the note');
+ assert.match(sheet,/لقطة البيانات <time dir="ltr">\{day\(snapshotDate\(s\)\)\}<\/time> · حدّ التقييم <time dir="ltr">\{day\(s\.asOf\)\}/);assert.match(sheet,/لقطة محفوظة · \{day\(snapshotDate\(s\)\)\}/);
+ assert.match(report,/تاريخ اللقطة: <bdi dir="ltr">\{row\.acquiredAt\?\?row\.asOf\}<\/bdi> · حدّ التقييم: <bdi dir="ltr">\{row\.asOf\}/);
+ assert.equal(route.match(/acquiredAt:snapshot\.acquiredAt\?\?snapshot\.asOf/g)?.length,2,'both report paths send the row capture time');
 });

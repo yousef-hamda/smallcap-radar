@@ -231,3 +231,6 @@ button,input{font:inherit}button,a{-webkit-tap-highlight-color:transparent}butto
 /* The number and its scale stay together however long the line beneath is. */
 .opportunity-score .score-line{grid-column:1/-1;display:flex;align-items:baseline;gap:5px;justify-content:flex-end}.opportunity-score .score-line>span{color:var(--muted);font-size:13px}
 @media(max-width:420px){.opportunity-score .score-line{justify-content:flex-start}}
+.method-note{margin:--spacing(2) 0;padding:--spacing(2) --spacing(3);border:1px solid var(--line);border-inline-start:3px solid var(--cyan);border-radius:var(--radius-sm);background:var(--panel);color:var(--foreground);line-height:1.7}
+.method-note small{color:var(--muted)}
+.company-summary .snapshot-dates{display:block;color:var(--muted);font-size:12px;margin-top:--spacing(1)}

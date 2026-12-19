@@ -51,3 +51,12 @@ export function factorEvidence(factor:Factor,fallbackLabels:Record<string,string
  const label=(id:string)=>RATING_COMPONENT_LABELS[id]??components.find(item=>item.componentId===id)?.label??fallbackLabels[id]??id;
  return {used:[...usedIds].filter(id=>!missingIds.has(id)).map(label),missing:[...missingIds].map((id):Missing=>({name:label(id),reason:why(id)}))};
 }
+/** The listing's own data date: its capture time, else its run's cutoff. `asOf` alone is the rating cutoff. */
+export const snapshotDate=(s:{asOf:string;acquiredAt?:string})=>s.acquiredAt??s.asOf;
+/** Release fields the UI reads. `previousMethod` marks a release rated under the prior rubric. */
+export type ReleaseMethod={previousMethod?:boolean;rubricVersion?:string};
+export const PREVIOUS_METHOD_NOTE='التقييمات المعروضة محسوبة بالطريقة السابقة؛ تظهر الطريقة الجديدة بعد الفحص الكامل التالي.';
+export function PreviousMethodNote({release}:{release?:ReleaseMethod|null}){
+ if(release?.previousMethod!==true)return null;
+ return <p className="method-note" role="note" data-testid="previous-method-note">{PREVIOUS_METHOD_NOTE}{release.rubricVersion&&<small> نسخة الطريقة: <bdi dir="ltr">{release.rubricVersion}</bdi></small>}</p>;
+}

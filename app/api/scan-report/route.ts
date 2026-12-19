@@ -30,7 +30,7 @@ export async function GET(req:Request){
     blockers.push({id:`${value.role==='evidence'?'evidence':'eligibility'}-${id}-${status.toLowerCase()}`,label:`${value.role==='evidence'?'فجوة الأدلة':'بوابة الأهلية'} · ${checkLabels[id]??id}`,status,count:Number(value.count)||0});
    }
    if(researchConflictCount)blockers.push({id:'sec-concept-conflict',label:'تعارض مفاهيم مالية من SEC يحتاج مراجعة',status:'UNKNOWN',count:researchConflictCount});
-   const rows=current.snapshots.map((snapshot:any,index:number)=>({symbol:snapshot.symbol,name:snapshot.name,asOf:snapshot.asOf,rank:current.rankPositions?.[index],evaluation:currentOpportunityEvaluation(snapshot,current.storedEvaluations?.[index]?.opportunity)}));
+   const rows=current.snapshots.map((snapshot:any,index:number)=>({symbol:snapshot.symbol,name:snapshot.name,asOf:snapshot.asOf,acquiredAt:snapshot.acquiredAt??snapshot.asOf,rank:current.rankPositions?.[index],evaluation:currentOpportunityEvaluation(snapshot,current.storedEvaluations?.[index]?.opportunity)}));
    return json({run,release:current.release,strategy,counts:{total,passed,failed,unknown:Math.max(0,total-passed-failed),withEvidence:current.summary.opportunityWithEvidence,ratings:current.summary.ratings,stale:current.summary.stale},blockers,rows,page:{offset,limit,hasMore:current.page.hasMore}});
   }
   {
@@ -52,7 +52,7 @@ export async function GET(req:Request){
    blockers.push(...eligibilityRows.map(row=>({id:`${row.role==='evidence'?'evidence':'eligibility'}-${row.id}-${String(row.status).toLowerCase()}`,label:`${row.role==='evidence'?'فجوة الأدلة':'بوابة الأهلية'} · ${checkLabels[row.id]??row.id}`,status:row.status as 'FAIL'|'UNKNOWN',count:Number(row.count)||0})));
    if(researchConflictCount)blockers.push({id:'sec-concept-conflict',label:'تعارض مفاهيم مالية من SEC يحتاج مراجعة',status:'UNKNOWN',count:researchConflictCount});
    const rows=(await database.prepare(`SELECT symbol,payload,evaluation,ROW_NUMBER() OVER (ORDER BY ${ratingOrderSql('evaluation')}) AS rank_position FROM fundamental_snapshots WHERE run_id=? ORDER BY rank_position LIMIT ? OFFSET ?`).bind(runId,limit+1,offset).all()).results as any[];
-   return json({run,strategy,counts:{total,passed,failed,unknown:Math.max(0,total-passed-failed),withEvidence:Number(counts?.withEvidence||0)},blockers,rows:rows.slice(0,limit).map(row=>{const snapshot=JSON.parse(row.payload),evaluation=JSON.parse(row.evaluation).opportunity??currentOpportunityEvaluation(snapshot,undefined);return {symbol:row.symbol,name:snapshot.name,asOf:snapshot.asOf,rank:Number(row.rank_position),evaluation};}),page:{offset,limit,hasMore:rows.length>limit}});
+   return json({run,strategy,counts:{total,passed,failed,unknown:Math.max(0,total-passed-failed),withEvidence:Number(counts?.withEvidence||0)},blockers,rows:rows.slice(0,limit).map(row=>{const snapshot=JSON.parse(row.payload),evaluation=JSON.parse(row.evaluation).opportunity??currentOpportunityEvaluation(snapshot,undefined);return {symbol:row.symbol,name:snapshot.name,asOf:snapshot.asOf,acquiredAt:snapshot.acquiredAt??snapshot.asOf,rank:Number(row.rank_position),evaluation};}),page:{offset,limit,hasMore:rows.length>limit}});
   }
  }catch(error){return json({error:statusOf(error,503)===409&&error instanceof Error?error.message:'تعذّر تحميل تقرير الجولة المحفوظة؛ حاول مجددًا',...(typeof (error as any)?.code==='string'?{code:(error as any).code}:{})},statusOf(error,503));}
 }
