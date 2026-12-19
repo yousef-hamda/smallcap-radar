@@ -3,14 +3,14 @@ import {compactRadarSnapshot,compactRadarEvaluation,radarCard} from './compact-r
 import {RATING_TIER,compareRatings,type RatingStatus} from './rating-status';
 import {env} from 'cloudflare:workers';
 import type {Snapshot} from './engine';
-import {opportunitySnapshotHash,isCurrentOpportunityEvaluation, type OpportunityEvaluation} from './opportunity-engine';
+import {opportunitySnapshotHash,isCurrentOpportunityEvaluation,releaseRatedShare, type OpportunityEvaluation} from './opportunity-engine';
 import {applyFinancingRisk} from './financing-risk';
 import {evaluateOpportunityDossier,opportunityDossierFromSnapshot} from './opportunity-dossier';
 
-import {OPPORTUNITY_SPEC,opportunitySpecHash} from './opportunity-spec';
+import {MIN_RELEASE_RATED_SHARE,RELEASE_FLOOR_MINIMUM_ROWS,OPPORTUNITY_SPEC,opportunitySpecHash} from './opportunity-spec';
 import {secUserAgentCacheVersion} from './sec-user-agent';
 import {industryObservation} from './opportunity-metrics';
-import {atRunCutoff,runCaptureSpan,runEvaluationCutoff,MAX_RUN_CAPTURE_SPAN_DAYS,RunCutoffError,buildIndustryContext,buildIndustryDistributions,industryKeys,industryPartition,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS,type IndustryDistribution,type IndustryObservation} from './industry-grades';
+import {atRunCutoff,runCaptureSpan,runPriceSpan,RUN_PRICE_SPAN_IGNORED_SHARE,runEvaluationCutoff,MAX_RUN_CAPTURE_SPAN_DAYS,RunCutoffError,buildIndustryContext,buildIndustryDistributions,industryKeys,industryPartition,uniqueIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS,type IndustryDistribution,type IndustryObservation} from './industry-grades';
 import {alignSnapshotFinancials,commonEquityListing} from './financial-integrity';
 /** Exactly what the evaluation reads, so pass 1 and grading see the same ratios. */
 const ratingInput=(snapshot:Snapshot)=>applyFinancingRisk(alignSnapshotFinancials(snapshot));
@@ -180,12 +180,18 @@ async function readRatingCounts(runId:string){
 // Never read `universe` (a whole directory on old runs) or the full retry queue.
 const RUN_COLUMNS='id,created_at,updated_at,status,source,stage,offset,processed,total,universe_total,screened_out,failed,quote_coverage,sec_requests,sec_success,sec_failed,fundamental_coverage,error,strategy_hash,lease_until,directory_version,frames_retry_count,notification_sent_at,json_array_length(retry_queue) AS retryPending';
 export const currentHash=()=>`${OPPORTUNITY_SPEC.id}:${opportunitySpecHash()}`;
-export async function readRankReleaseIdentity(runId:string,expectedToken?:string) {
+/** `previousMethod` allows a release rated under an earlier rubric: it is
+ * shown only until the first release under the current rubric exists. */
+export async function readRankReleaseIdentity(runId:string,expectedToken?:string,previousMethod=false) {
  const row=await db().prepare('SELECT v.revision,v.rubric_hash,COALESCE(r.revision,0) AS current_revision FROM opportunity_rank_versions v LEFT JOIN opportunity_rating_versions r ON r.run_id=v.run_id WHERE v.run_id=?').bind(runId).first() as any;
  if(!row)throw Object.assign(Error('النسخة المحفوظة غير جاهزة؛ حدّث القائمة.'),{status:409});
  const token=`${runId}:${Number(row.revision)}:${row.rubric_hash}`;
- if(expectedToken&&(expectedToken!==token||Number(row.revision)!==Number(row.current_revision)||row.rubric_hash!==opportunitySpecHash()))throw Object.assign(Error('تغيّرت نسخة التقييم؛ حدّث القائمة قبل تحميل المزيد أو فتح الملف.'),{status:409});
- return {runId,revision:Number(row.revision),rubricHash:String(row.rubric_hash),token};
+ if(expectedToken&&(expectedToken!==token||Number(row.revision)!==Number(row.current_revision)||(!previousMethod&&row.rubric_hash!==opportunitySpecHash())))throw Object.assign(Error('تغيّرت نسخة التقييم؛ حدّث القائمة قبل تحميل المزيد أو فتح الملف.'),{status:409});
+ const previous=row.rubric_hash!==opportunitySpecHash();
+ // The readable spec version: the current one, or the one saved in a rating of
+ // that release (left out when none can be read).
+ const version=previous?(await db().prepare("SELECT json_extract(s.evaluation,'$.opportunity.version') AS version FROM opportunity_rankings r JOIN fundamental_snapshots s ON s.run_id=r.run_id AND s.symbol=r.symbol WHERE r.run_id=? AND json_extract(s.evaluation,'$.opportunity.hash')=? LIMIT 1").bind(runId,row.rubric_hash).first() as any)?.version:OPPORTUNITY_SPEC.version;
+ return {runId,revision:Number(row.revision),rubricHash:String(row.rubric_hash),token,previousMethod:previous,...(typeof version==='string'&&version?{rubricVersion:version}:{})};
 }
 /** A provisional research queue, never a second score or an eligibility gate.
  * Market-data rights can be unknown here; the saved PASS/UNKNOWN safety checks
@@ -232,9 +238,9 @@ const researchFitSql=`
  AND EXISTS(SELECT 1 FROM json_each(s.evaluation,'$.opportunity.checks') c WHERE json_extract(c.value,'$.id')='security' AND json_extract(c.value,'$.status')='PASS')
  AND NOT EXISTS(SELECT 1 FROM json_each(s.evaluation,'$.opportunity.checks') c WHERE json_extract(c.value,'$.id') IN ('market-cap','liquidity','price') AND json_extract(c.value,'$.status')='FAIL')`;
 const RESEARCH_FIT_PROJECTION_VERSION='research-fit-v1';
-async function researchFitProjectionReady(runId:string){
+async function researchFitProjectionReady(runId:string,rubric=opportunitySpecHash()){
  const row=await db().prepare(`SELECT p.revision,p.rubric_hash,p.projection_version,p.complete,v.revision AS rank_revision,v.rubric_hash AS rank_hash,COALESCE(r.revision,0) AS current_revision FROM opportunity_rank_projection_versions p JOIN opportunity_rank_versions v ON v.run_id=p.run_id LEFT JOIN opportunity_rating_versions r ON r.run_id=p.run_id WHERE p.run_id=?`).bind(runId).first() as any;
- return !!row&&Number(row.complete)===1&&row.projection_version===RESEARCH_FIT_PROJECTION_VERSION&&row.rubric_hash===opportunitySpecHash()&&row.rank_hash===opportunitySpecHash()&&Number(row.revision)===Number(row.rank_revision)&&Number(row.revision)===Number(row.current_revision);
+ return !!row&&Number(row.complete)===1&&row.projection_version===RESEARCH_FIT_PROJECTION_VERSION&&row.rubric_hash===rubric&&row.rank_hash===rubric&&Number(row.revision)===Number(row.rank_revision)&&Number(row.revision)===Number(row.current_revision);
 }
 /** Process one bounded rank-position slice. Cursor, derived flags and completion
  * marker commit together; interrupted slices resume from the last committed
@@ -317,14 +323,31 @@ export async function publishRunAggregatesBatch(runId:string,batchSize=100){
   return {runId,done,busy:false,processed:rows.length,cursor,revision};
  }finally{await d.prepare("UPDATE opportunity_run_aggregates SET owner='',lease_until=0 WHERE run_id=? AND owner=?").bind(runId,owner).run();}
 }
-async function readRunAggregates(runId:string,revision:number){
- const row=await db().prepare('SELECT summary_json,coverage_json FROM opportunity_run_aggregates WHERE run_id=? AND revision=? AND rubric_hash=? AND complete=1').bind(runId,revision,opportunitySpecHash()).first() as any;
+async function readRunAggregates(runId:string,revision:number,rubric=opportunitySpecHash()){
+ const row=await db().prepare('SELECT summary_json,coverage_json FROM opportunity_run_aggregates WHERE run_id=? AND revision=? AND rubric_hash=? AND complete=1').bind(runId,revision,rubric).first() as any;
  if(!row)return null;
  try{const state=JSON.parse(row.summary_json);return {summary:state.summary,coverage:JSON.parse(row.coverage_json)}}catch{return null;}
 }
 
+/** The run readers see when none is pinned. Only runs measured under the
+ * current method are rated into a new list: an older run lacks the inputs the
+ * current rubric needs. Until a current-method list is published, the newest
+ * intact list under an earlier rubric stays on show, marked previousMethod. */
+async function selectServedRun():Promise<{run:any;previousMethod:boolean}>{
+ const d=db(),rubric=opportunitySpecHash();
+ const newest=await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) AND ${refusedRunSql} ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).bind(rubric).first() as any;
+ const own=newest?await currentEvaluationRelease(String(newest.id)):null;
+ // Already released under the current rubric (whichever method acquired it):
+ // shown, and a changed release still refuses reads (409) rather than falling back.
+ if(newest&&own?.rubric_hash===rubric)return {run:newest,previousMethod:false};
+ const released=(current:boolean)=>d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r JOIN opportunity_rank_versions v ON v.run_id=r.id LEFT JOIN opportunity_rating_versions rv ON rv.run_id=r.id WHERE r.status IN ('complete','partial') AND r.stage>=13 AND r.source LIKE '%· full' AND v.rubric_hash${current?'=':'<>'}? AND v.revision=COALESCE(rv.revision,0) ORDER BY r.updated_at DESC,r.created_at DESC LIMIT 1`).bind(rubric).first() as Promise<any>;
+ const published=await released(true);if(published)return {run:published,previousMethod:false};
+ const previous=await released(false);if(previous)return {run:previous,previousMethod:true};
+ // No list exists yet: the newest finished run, pending its rating.
+ return {run:newest,previousMethod:false};
+}
 export async function readState(options:{strategy?:'opportunity'|'favorites';opportunityState?:'ranked'|'needs-research'|'excluded'|'all';researchFit?:boolean;rating?:RatingFilter;limit?:number;offset?:number;owner?:string;query?:string;runId?:string;releaseToken?:string;view?:'compact'}={}){await ensureSchema();const d=db();const cacheKey=JSON.stringify([currentHash(),opportunitySpecHash(),options.strategy||'opportunity',options.opportunityState||'ranked',options.researchFit===true,options.rating??'all',options.owner||'',options.query||'',options.limit??150,options.offset??0,options.runId,options.releaseToken,options.view]);
- if(options.runId&&options.releaseToken)await readRankReleaseIdentity(options.runId,options.releaseToken);
+ if(options.runId&&options.releaseToken)await readRankReleaseIdentity(options.runId,options.releaseToken,true);
  const cached=stateCache.get(cacheKey);if(cached&&cached.expiresAt>Date.now())return cached.value;if(cached)stateCache.delete(cacheKey);const active=await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs WHERE strategy_hash=? ORDER BY CASE WHEN source LIKE 'Bulk Quotes/%' AND status IN ('running','partial') AND stage<13 THEN 0 ELSE 1 END,updated_at DESC,created_at DESC LIMIT 1`).bind(currentHash()).first();
  // A quick sample may be newer than a full scan. It must not silently replace
  // the user's main result set; prefer the newest full-market snapshot whenever
@@ -333,26 +356,23 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
  // result set with its still-enriching (and therefore often empty) rows.
  // Prefer the newest completed/partial market run; only fall back to running
  // when no finished result exists yet (first-ever scan).
- const finished=await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) AND ${refusedRunSql} ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).bind(opportunitySpecHash()).first();
  const running=await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs WHERE status='running' AND processed>0 AND strategy_hash=? ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).bind(currentHash()).first();
- const fallback=finished?null:await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) AND ${refusedRunSql} ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1`).bind(opportunitySpecHash()).first();
  const pinned=options.runId?await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs WHERE id=? AND status IN ('complete','partial') AND (stage>=13 OR source='import')`).bind(options.runId).first():null;
  if(options.runId&&!pinned)throw Object.assign(Error('جولة التقييم المطلوبة غير متاحة كنسخة مكتملة.'),{status:409});
- // Keep showing the last published ratings while a newer finished scan is still
- // being rated for the first time. Its own date is displayed, so older data is
- // never called new. A published release that changed still refuses reads.
- const neverPublished=!pinned&&finished&&!await d.prepare('SELECT 1 FROM opportunity_rank_versions WHERE run_id=?').bind(finished.id).first();
- const published=neverPublished?await d.prepare(`SELECT ${RUN_COLUMNS} FROM strategy_runs r JOIN opportunity_rank_versions v ON v.run_id=r.id LEFT JOIN opportunity_rating_versions rv ON rv.run_id=r.id WHERE r.status IN ('complete','partial') AND r.stage>=13 AND r.source LIKE '%· full' AND v.rubric_hash=? AND v.revision=COALESCE(rv.revision,0) ORDER BY r.updated_at DESC,r.created_at DESC LIMIT 1`).bind(opportunitySpecHash()).first():null;
- const latest=pinned||published||finished||fallback||running;
+ const served=await selectServedRun();
+ // A pinned run is read as previous-method only while it is the list shown.
+ const previousMethod=pinned?served.previousMethod&&served.run?.id===pinned.id:served.previousMethod;
+ const latest=pinned||served.run||running;
  const currentData=!!latest&&latest.strategy_hash===currentHash();
  const strategy=options.strategy==='favorites'?'favorites':'opportunity';
  // A completed scan can predate the strategy run hash while every saved row
  // has already been rescored with the current factor rubric. Check the saved
  // evaluation hashes before choosing the expensive legacy backfill path. The
  // run remains stale as data; only its evaluation can be current.
- if(latest)await ensureRunEvaluations(String(latest.id));
- const release=latest?await readRankReleaseIdentity(String(latest.id),options.releaseToken):null;
- if(latest&&options.researchFit===true&&strategy==='opportunity'&&!await researchFitProjectionReady(String(latest.id)))throw Object.assign(Error('قائمة البحث قيد التجهيز؛ حاول مجددًا بعد قليل.'),{status:409,code:'projection_pending'});
+ if(latest&&!previousMethod)await ensureRunEvaluations(String(latest.id));
+ const release=latest?await readRankReleaseIdentity(String(latest.id),options.releaseToken,previousMethod):null;
+ const releaseRubric=release?.rubricHash??opportunitySpecHash();
+ if(latest&&options.researchFit===true&&strategy==='opportunity'&&!await researchFitProjectionReady(String(latest.id),releaseRubric))throw Object.assign(Error('قائمة البحث قيد التجهيز؛ حاول مجددًا بعد قليل.'),{status:409,code:'projection_pending'});
  const currentEvaluation=!!latest;
  const limit=Math.max(1,Math.min(250,Math.floor(options.limit??150)));
  const offset=Math.max(0,Math.floor(options.offset??0));
@@ -375,8 +395,8 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
  const portfolioCount=options.owner?Number((await d.prepare("SELECT COUNT(*) AS count FROM (SELECT symbol FROM portfolio_transactions WHERE owner=? GROUP BY symbol HAVING SUM(CASE side WHEN 'buy' THEN quantity ELSE -quantity END)>0.00000001)").bind(options.owner).first() as any)?.count||0):0;
  const exactRowCount=latest?Number((await d.prepare('SELECT COUNT(*) AS total FROM fundamental_snapshots WHERE run_id=?').bind(latest.id).first() as any)?.total??0):0;
  const ratings=latest?await readRatingCounts(String(latest.id)):null;
- const aggregateCacheKey=`${latest?.id??''}:${release?.revision??0}:${opportunitySpecHash()}`;
- const durableAggregates=currentEvaluation&&release?await readRunAggregates(String(latest.id),Number(release.revision)):null;
+ const aggregateCacheKey=`${latest?.id??''}:${release?.revision??0}:${releaseRubric}`;
+ const durableAggregates=currentEvaluation&&release?await readRunAggregates(String(latest.id),Number(release.revision),releaseRubric):null;
  let summaryRow=durableAggregates?.summary??(currentEvaluation&&exactRowCount<=500?runSummaryCache.get(aggregateCacheKey):null);
  if(currentEvaluation&&!summaryRow&&exactRowCount<=500){
  summaryRow=await d.prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN json_extract(evaluation, '$.opportunity.state')='ranked' THEN 1 ELSE 0 END) AS opportunityRanked, SUM(CASE WHEN json_extract(evaluation, '$.opportunity.state')='needs-research' THEN 1 ELSE 0 END) AS opportunityNeedsResearch, SUM(CASE WHEN json_extract(evaluation, '$.opportunity.state')='excluded' THEN 1 ELSE 0 END) AS opportunityExcluded, SUM(CASE WHEN EXISTS(SELECT 1 FROM json_each(evaluation,'$.opportunity.factors') f WHERE json_extract(f.value,'$.evidenced')=1) THEN 1 ELSE 0 END) AS opportunityWithEvidence, SUM(CASE WHEN EXISTS(SELECT 1 FROM json_each(evaluation,'$.opportunity.factors') f WHERE json_type(f.value,'$.score') IS NULL OR json_type(f.value,'$.score') NOT IN ('integer','real')) THEN 1 ELSE 0 END) AS missingFactorScores, SUM(CASE WHEN json_type(evaluation,'$.opportunity.score') IN ('integer','real') THEN 0 ELSE 1 END) AS missingFinalGrades FROM fundamental_snapshots WHERE run_id=?`).bind(latest.id).first() as any;
@@ -498,7 +518,7 @@ export async function readState(options:{strategy?:'opportunity'|'favorites';opp
  const compact=(payload:string)=>{const parsed=JSON.parse(payload);const deep=strategy==='favorites'?deepSessionBySymbol.get(parsed.symbol)?.snapshot:null;if(deep&&Number.isFinite(deep.dailyChange)&&deep.provenance?.dailyChange){parsed.dailyChange=deep.dailyChange;if(Number.isFinite(deep.price))parsed.price=deep.price;parsed.provenance={...parsed.provenance,price:deep.provenance.price??parsed.provenance?.price,dailyChange:deep.provenance.dailyChange};}delete parsed.history;return options.view==='compact'?compactRadarSnapshot(parsed):parsed};
  // A card was cut from this exact release; everything else is compacted here.
  const cards=pageRows.map((row:any)=>row.card?JSON.parse(row.card):null);
- const fullEvaluatedRows=pageRows.map((row:any,index:number)=>{if(cards[index])return {opportunity:cards[index].opportunity};const result=JSON.parse(row.evaluation);if(result.opportunity?.hash===opportunitySpecHash())return result;const snapshot=applyFinancingRisk(JSON.parse(row.payload));return {...result,opportunity:evaluateSnapshotOpportunity(snapshot)}});
+ const fullEvaluatedRows=pageRows.map((row:any,index:number)=>{if(cards[index])return {opportunity:cards[index].opportunity};const result=JSON.parse(row.evaluation);if(result.opportunity?.hash===releaseRubric)return result;const snapshot=applyFinancingRisk(JSON.parse(row.payload));return {...result,opportunity:evaluateSnapshotOpportunity(snapshot)}});
  const evaluatedRows=options.view==='compact'?fullEvaluatedRows.map((row:any)=>({...row,opportunity:compactRadarEvaluation(row.opportunity)})):fullEvaluatedRows;
  const stale=!!latest&&!currentData;
  const value={release,run:active?{...active,stale}:null,dataRunId:latest?.id,dataRun:latest?{...latest,stale}:null,snapshots:pageRows.map((r:any,index:number)=>cards[index]?.snapshot??compact(r.payload)),storedEvaluations:evaluatedRows,rankPositions:pageRows.map((row:any)=>row.rank_position??null),favorites:fav.map((r:any)=>r.symbol),portfolioCount,coverage,aggregatesReady,summary:{total:exactRowCount,ratings,sortedCount:exactRowCount,missingFactorScores:summaryRow?Number(summaryRow.missingFactorScores||0):latest?null:0,missingFinalGrades:summaryRow?Number(summaryRow.missingFinalGrades||0):latest?null:0,opportunityRanked:summaryRow?Number(summaryRow.opportunityRanked||0):latest?null:0,opportunityNeedsResearch:summaryRow?Number(summaryRow.opportunityNeedsResearch||0):latest?null:0,opportunityExcluded:summaryRow?Number(summaryRow.opportunityExcluded||0):latest?null:0,opportunityWithEvidence:summaryRow?Number(summaryRow.opportunityWithEvidence||0):latest?null:0,opportunityFactorIncomplete:summaryRow?.opportunityFactorIncomplete??null,opportunityEligibilityBlockers:summaryRow?.opportunityEligibilityBlockers??null,stale},page:{strategy,limit,offset,hasMore:rows.length>limit}};
@@ -513,14 +533,15 @@ export async function log(runId:string,stage:string,message:string){await db().p
 
 
 const evaluationBatchLimit=100;
-const CAPTURE_SPAN_ERROR='capture-span:';
-/** A run refused for its capture span: readers skip it and keep the previous list. */
-const refusedRunSql="NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=r.id AND j.phase='failed' AND j.rubric_hash=? AND j.error LIKE 'capture-span:%')";
+const CAPTURE_SPAN_ERROR='capture-span:',PRICE_SPAN_ERROR='price-span:',RATING_FLOOR_ERROR='rating-floor:';
+/** A run refused for its capture span, price dates or too few ratings:
+ * readers skip it and keep the previous list. */
+const refusedRunSql=`NOT EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=r.id AND j.phase='failed' AND j.rubric_hash=? AND (j.error LIKE '${CAPTURE_SPAN_ERROR}%' OR j.error LIKE '${PRICE_SPAN_ERROR}%' OR j.error LIKE '${RATING_FLOOR_ERROR}%'))`;
 function pendingEvaluationError(runId:string,progress?:any){
- if(progress?.phase==='failed'&&String(progress?.error??'').startsWith(CAPTURE_SPAN_ERROR)){
-  const days=String(progress.error).match(/captured ([\d.]+) days apart/)?.[1];
-  return Object.assign(Error(`لم تُنشر تقييمات هذه الجولة: التُقطت بيانات صفوفها على مدى ${days??'أكثر من 7'} يومًا، وهذا أطول من أن تُقيَّم عند لحظة واحدة. تبقى القائمة المنشورة السابقة.`),{status:409,code:'evaluation_refused',runId,phase:'failed',cursor:''});
- }
+ const error=String(progress?.error??''),refused=(message:string)=>Object.assign(Error(`لم تُنشر تقييمات هذه الجولة: ${message} تبقى القائمة المنشورة السابقة.`),{status:409,code:'evaluation_refused',runId,phase:'failed',cursor:''});
+ if(progress?.phase==='failed'&&error.startsWith(CAPTURE_SPAN_ERROR))return refused(`التُقطت بيانات صفوفها على مدى ${error.match(/captured ([\d.]+) days apart/)?.[1]??'أكثر من 7'} يومًا، وهذا أطول من أن تُقيَّم عند لحظة واحدة.`);
+ if(progress?.phase==='failed'&&error.startsWith(PRICE_SPAN_ERROR))return refused('تواريخ أسعار صفوفها متباعدة أو قديمة مقارنة بتاريخ التقييم.');
+ if(progress?.phase==='failed'&&error.startsWith(RATING_FLOOR_ERROR))return refused(`قُيّم ${error.match(/rated ([\d.]+)%/)?.[1]??'أقل من 50'}% فقط من الأسهم العادية لشركات تشغيلية ذات سعر حديث، والحد الأدنى للنشر ${MIN_RELEASE_RATED_SHARE*100}%.`);
  if(progress?.phase==='failed'&&String(progress?.error??'').startsWith('Run clock invalid:'))return Object.assign(Error('لم تُنشر تقييمات هذه الجولة: تاريخ التقاط بعض صفوفها غير صالح.'),{status:503,code:'evaluation_failed',runId,phase:'failed',cursor:''});const failed=progress?.phase==='failed';return Object.assign(Error(failed?'تعذّر تجهيز نسخة التقييم المحفوظة؛ يلزم فحص مصدر اللقطة المؤرشفة.':'التقييم قيد التجهيز؛ حاول مجددًا بعد قليل.'),{status:failed?503:409,code:failed?'evaluation_failed':'evaluation_pending',runId,phase:progress?.phase??'pending',cursor:progress?.cursor??''});}
 async function currentEvaluationRelease(runId:string){
  return db().prepare('SELECT v.revision,v.rubric_hash,COALESCE(r.revision,0) AS current_revision FROM opportunity_rank_versions v LEFT JOIN opportunity_rating_versions r ON r.run_id=v.run_id WHERE v.run_id=?').bind(runId).first() as Promise<any>;
@@ -530,6 +551,8 @@ async function currentEvaluationRelease(runId:string){
 export async function ensureRunEvaluations(runId:string){
  const release=await currentEvaluationRelease(runId);
  if(release&&release.rubric_hash===opportunitySpecHash()&&Number(release.revision)===Number(release.current_revision))return;
+ // The list shown under the previous method is readable as saved.
+ if(release&&Number(release.revision)===Number(release.current_revision)){const served=await selectServedRun();if(served.previousMethod&&served.run?.id===runId)return;}
  const progress=await db().prepare('SELECT phase,cursor,error FROM opportunity_evaluation_jobs WHERE run_id=?').bind(runId).first();
  throw pendingEvaluationError(runId,progress);
 }
@@ -566,13 +589,18 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
   if(phase==='cutoff'){
    // One clock for the whole run, taken from its rows once acquisition has
    // written them (a later row raises the revision and restarts the job).
-   const clocks=(await d.prepare("SELECT json_extract(payload,'$.asOf') AS asOf,json_extract(payload,'$.acquiredAt') AS acquiredAt FROM fundamental_snapshots WHERE run_id=?").bind(runId).all()).results as any[];
+   const clocks=(await d.prepare("SELECT json_extract(payload,'$.asOf') AS asOf,json_extract(payload,'$.acquiredAt') AS acquiredAt,CASE WHEN json_type(payload,'$.price') IN ('integer','real') THEN json_extract(payload,'$.provenance.price.periodEnd') END AS priceAt FROM fundamental_snapshots WHERE run_id=?").bind(runId).all()).results as any[];
    const value=runEvaluationCutoff(clocks.map(row=>row.asOf),new Date(now).toISOString()),span=runCaptureSpan(clocks.map(row=>row.acquiredAt??row.asOf));
+   // A row's clock can move on (a later stage rewrote it) while its price stays
+   // old, so the price dates of a market-size run are checked on their own as
+   // well. A smaller run is a sample (a quick scan, a test) and is not held to it.
+   const prices=clocks.length>=RELEASE_FLOOR_MINIMUM_ROWS?runPriceSpan(clocks.map(row=>row.priceAt),value):{rows:0,days:0,lagDays:0,oldest:'',newest:''};
    // Rows captured more than a week apart are not one point in time. Rated at
    // one cutoff, most of them would lose their prices as stale, so the run is
    // refused: it is never published and readers keep the previous list.
-   if(span.days>MAX_RUN_CAPTURE_SPAN_DAYS){
-    const reason=`${CAPTURE_SPAN_ERROR} rows were captured ${span.days.toFixed(1)} days apart (${span.first} to ${span.last}); the limit is ${MAX_RUN_CAPTURE_SPAN_DAYS} days`;
+   const reason=span.days>MAX_RUN_CAPTURE_SPAN_DAYS?`${CAPTURE_SPAN_ERROR} rows were captured ${span.days.toFixed(1)} days apart (${span.first} to ${span.last}); the limit is ${MAX_RUN_CAPTURE_SPAN_DAYS} days`
+    :prices.days>MAX_RUN_CAPTURE_SPAN_DAYS||prices.lagDays>MAX_RUN_CAPTURE_SPAN_DAYS?`${PRICE_SPAN_ERROR} price dates of ${prices.rows} rows run from ${prices.oldest} to ${prices.newest} (${prices.days.toFixed(1)} days, oldest ${Math.round(RUN_PRICE_SPAN_IGNORED_SHARE*100)}% left out) and the newest is ${prices.lagDays.toFixed(1)} days before the cutoff ${value}; the limit is ${MAX_RUN_CAPTURE_SPAN_DAYS} days for each`:'';
+   if(reason){
     await d.batch([gate,gated("UPDATE opportunity_evaluation_jobs SET phase='failed',error=?,cursor='',owner='',lease_until=0,batch_token='' WHERE run_id=? AND generation=? AND owner=? AND batch_token=?",[reason])]);
     await log(runId,'opportunity-evaluation',`Not published: ${reason}.`);invalidateStateCache();
     return {runId,done:false,busy:false,failed:true,phase:'failed',cursor:''};
@@ -665,6 +693,18 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
    const done=rows.length<evalSize,nextCursor=done?'':String(rows.at(-1)?.symbol??cursor),nextPhase=done?'publish':'evaluate';
    writes.push(checkpoint(nextPhase,nextCursor,expected+changed));await d.batch(writes);
   }else if(phase==='publish'){
+   // Publication floor: a release in which most priced common operating
+   // companies have no rating would replace a useful list with an empty one.
+   // With no published list to keep, refusing would leave readers nothing.
+   const keepable=await d.prepare("SELECT 1 FROM strategy_runs r JOIN opportunity_rank_versions v ON v.run_id=r.id LEFT JOIN opportunity_rating_versions rv ON rv.run_id=r.id WHERE r.id<>? AND r.status IN ('complete','partial') AND r.stage>=13 AND r.source LIKE '%· full' AND v.revision=COALESCE(rv.revision,0) LIMIT 1").bind(runId).first();
+   const floorRows=(await d.prepare("SELECT json_extract(payload,'$.securityType') AS securityType,json_extract(evaluation,'$.opportunity.businessKind') AS businessKind,json_extract(evaluation,'$.opportunity.ratingStatus') AS ratingStatus,json_extract(payload,'$.price') AS price,json_extract(payload,'$.provenance.price.availableAt') AS priceAvailableAt FROM fundamental_snapshots WHERE run_id=?").bind(runId).all()).results as any[];
+   const floor=releaseRatedShare(floorRows,cutoff),share=floor.share;
+   if(keepable&&floorRows.length>=RELEASE_FLOOR_MINIMUM_ROWS&&share<MIN_RELEASE_RATED_SHARE){
+    const reason=`${RATING_FLOOR_ERROR} rated ${(share*100).toFixed(1)}% (${floor.scored} of ${floor.total}) of common operating companies with a fresh price; the floor is ${MIN_RELEASE_RATED_SHARE*100}%`;
+    await d.batch([gate,gated("UPDATE opportunity_evaluation_jobs SET phase='failed',error=?,cursor='',owner='',lease_until=0,batch_token='' WHERE run_id=? AND generation=? AND owner=? AND batch_token=?",[reason])]);
+    await log(runId,'opportunity-evaluation',`Not published: ${reason}.`);invalidateStateCache();
+    return {runId,done:false,busy:false,failed:true,phase:'failed',cursor:''};
+   }
    const result=await d.batch([
     gate,
     d.prepare('DELETE FROM opportunity_rankings WHERE run_id=? AND EXISTS(SELECT 1 FROM opportunity_evaluation_jobs j WHERE j.run_id=? AND j.generation=? AND j.owner=? AND j.batch_token=? AND COALESCE((SELECT revision FROM opportunity_rating_versions WHERE run_id=?),0)=?)').bind(runId,runId,generation,owner,batchToken,runId,expected),
@@ -699,11 +739,13 @@ export async function advanceRunEvaluationsBatch(runId:string,batchSize=80){
 /** The same completed full universe selection used by radar and profiles. */
 export async function readCanonicalCompany(symbol:string,runId?:string,releaseToken?:string) {
  await ensureSchema();const d=db();
- const run=runId?await d.prepare("SELECT id FROM strategy_runs WHERE id=? AND status IN ('complete','partial') AND (stage>=13 OR source='import')").bind(runId).first() as any:await d.prepare("SELECT id FROM strategy_runs r WHERE status IN ('complete','partial') AND (stage>=13 OR source='import') AND EXISTS(SELECT 1 FROM fundamental_snapshots s WHERE s.run_id=r.id) ORDER BY CASE WHEN source LIKE '%· full' THEN 0 ELSE 1 END, updated_at DESC,created_at DESC LIMIT 1").first() as any;
+ const served=await selectServedRun();
+ const run=runId?await d.prepare("SELECT id FROM strategy_runs WHERE id=? AND status IN ('complete','partial') AND (stage>=13 OR source='import')").bind(runId).first() as any:served.run;
  if(runId&&!run)throw Object.assign(Error('جولة التقييم المطلوبة غير متاحة.'),{status:409});
  if(!run)return null;
- await ensureRunEvaluations(run.id);
- const release=await readRankReleaseIdentity(String(run.id),releaseToken);
+ const previousMethod=served.previousMethod&&served.run?.id===run.id;
+ if(!previousMethod)await ensureRunEvaluations(run.id);
+ const release=await readRankReleaseIdentity(String(run.id),releaseToken,previousMethod);
  const row=await d.prepare("SELECT s.symbol,s.payload,s.evaluation,r.rank_position FROM fundamental_snapshots s JOIN opportunity_rankings r ON r.run_id=s.run_id AND r.symbol=s.symbol WHERE s.run_id=? AND s.symbol=?").bind(run.id,symbol).first() as any;
  if(!row)return null;
  const restored=await restoreArchivedRow(row);

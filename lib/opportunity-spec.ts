@@ -43,6 +43,16 @@ export const OPPORTUNITY_SPEC = {
   // A run whose rows were captured more than this many days apart is refused:
   // not published, and readers keep the previous list.
   maxRunCaptureSpanDays: 7,
+  // In a market-size run (releaseFloorMinimumRows) the same limit applies to
+  // the run's price dates (the oldest 5% left out) and to how far its newest
+  // price lags the cutoff.
+  // A release is published only if at least this share of current common
+  // operating companies with a fresh price is rated or partial; otherwise it
+  // is refused and readers keep the previous list.
+  minReleaseRatedShare: 0.5,
+  // The floor and the price-date limit judge a market universe; a run with
+  // fewer rows than this is a sample (tests, a quick scan) and is not held to them.
+  releaseFloorMinimumRows: 500,
   // Digital assets at or above this share of total assets: no company model
   // fits, so the listing has no score (status insufficient, reason shown).
   assetHoldingShare: 0.5,
@@ -138,3 +148,5 @@ export function ratingArithmeticValid(value: { score: number; ratingStatus?: str
     && value.factors.every((factor, index) => factor.effectiveWeight === weights[index] && factor.points === (scored ? opportunityFactorPoints(factor.score, weights[index]) : 0))
     && value.score === (scored ? opportunityPointsTotal(value.factors) : 0);
 }
+/** Publication floor; see OPPORTUNITY_SPEC.minReleaseRatedShare. */
+export const MIN_RELEASE_RATED_SHARE=OPPORTUNITY_SPEC.minReleaseRatedShare,RELEASE_FLOOR_MINIMUM_ROWS=OPPORTUNITY_SPEC.releaseFloorMinimumRows;

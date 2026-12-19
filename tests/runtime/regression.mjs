@@ -51,8 +51,13 @@ import webpush from 'web-push';
 import {secUserAgent,secUserAgentCacheVersion} from '../../.test-build/sec-user-agent.mjs';
 await ensureSchema();
 const base=fixtures[0];
-async function finishEvaluation(runId,batchSize=80){let result=await advanceRunEvaluationsBatch(runId,batchSize),ticks=0;while(!result.done&&ticks++<2000)result=await advanceRunEvaluationsBatch(runId,batchSize);assert.equal(result.done,true,`evaluation repair should finish for ${runId}`);return result;}
+async function finishEvaluation(runId,batchSize=80){let result=await advanceRunEvaluationsBatch(runId,batchSize),ticks=0;while(!result.done&&ticks++<2000)result=await advanceRunEvaluationsBatch(runId,batchSize);assert.equal(result.done,true,`evaluation repair should finish for ${runId}: ${sqlite.prepare('SELECT error FROM opportunity_evaluation_jobs WHERE run_id=?').get(runId)?.error??''}`);return result;}
 process.env.SEC_USER_AGENT??='SmallCapRadar/2.2 (contact: tests@example.com)';
+// Release guards keep an already published list; tests about publication
+// mechanics hide the other fixtures' lists so none is there to keep.
+const hideOtherLists=()=>db().prepare("UPDATE strategy_runs SET source=source||' #hidden' WHERE source NOT LIKE '% #hidden'").run();
+const showOtherLists=()=>db().prepare("UPDATE strategy_runs SET source=substr(source,1,length(source)-8) WHERE source LIKE '% #hidden'").run();
+
 test('database-backed request limiter coordinates fixed-window quotas by client',async()=>{
  const request=new Request('https://radar.test/api/rate-limit',{headers:{'cf-connecting-ip':'198.51.100.1','x-forwarded-for':'192.0.2.77, 198.51.100.9'}}),now=1_800_000_000_000;
  await enforceRequestLimit(request,'rate-test',2,60_000,now);await enforceRequestLimit(new Request(request.url,{headers:{'cf-connecting-ip':'203.0.113.8','x-forwarded-for':'192.0.2.77, 198.51.100.9'}}),'rate-test',2,60_000,now+1);
@@ -142,8 +147,8 @@ test('legacy scoring snapshots are re-evaluated in bounded batches and preserve 
 test('large legacy evaluator backfill persists current-hash rows across keyset batches',async()=>{
  const now='2202-01-01T00:00:00.000Z',count=501;
  await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,processed,stage,strategy_hash) VALUES('legacy-backfill',?,?,'complete','Legacy full scan',?,?,13,'retired-opportunity-hash')").bind(now,now,count,count).run();
- for(let start=0;start<count;start+=100){const batch=[];for(let index=start;index<Math.min(count,start+100);index++){const symbol=`MIGRATE-${String(index).padStart(4,'0')}`,snapshot={...base,symbol,asOf:now};batch.push(db().prepare('INSERT INTO fundamental_snapshots(id,run_id,symbol,as_of,payload,evaluation) VALUES(?,?,?,?,?,?)').bind(`legacy-backfill:${symbol}`,'legacy-backfill',symbol,now,JSON.stringify(snapshot),JSON.stringify({opportunity:{hash:'retired-opportunity-hash'}})));}await db().batch(batch);}
- await finishEvaluation('legacy-backfill',80);
+ for(let start=0;start<count;start+=100){const batch=[];for(let index=start;index<Math.min(count,start+100);index++){const symbol=`MIGRATE-${String(index).padStart(4,'0')}`,snapshot={...base,symbol,asOf:now,provenance:{...base.provenance,price:{...base.provenance.price,periodEnd:'2201-12-31',availableAt:'2201-12-31T21:00:00Z',retrievedAt:'2201-12-31T22:00:00Z'}}};batch.push(db().prepare('INSERT INTO fundamental_snapshots(id,run_id,symbol,as_of,payload,evaluation) VALUES(?,?,?,?,?,?)').bind(`legacy-backfill:${symbol}`,'legacy-backfill',symbol,now,JSON.stringify(snapshot),JSON.stringify({opportunity:{hash:'retired-opportunity-hash'}})));}await db().batch(batch);}
+ await hideOtherLists();try{await finishEvaluation('legacy-backfill',80);}finally{await showOtherLists();}
  const originalPrepare=runtimeEnv.DB.prepare;
  runtimeEnv.DB.prepare=sql=>{
   if(/^SELECT payload,evaluation FROM fundamental_snapshots WHERE run_id=\? AND/.test(sql)&&!/LIMIT/.test(sql))throw Error('stale scan attempted an unbounded payload read');
@@ -906,7 +911,7 @@ test('import preserves share ratio and enrichment, rejecting unrecognized fields
 });
 test('15000 directory rows use bounded durable pages and resume quote progress',async()=>{
  const companies=Array.from({length:15000},(_,i)=>({ticker:`SYN${i}`,name:'Synthetic company only',cik:i+1,exchange:'NYSE',price:5,marketCap:100e6}));
- setUniverse(companies);
+ setUniverse(companies);await hideOtherLists();
  await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,strategy_hash) VALUES('large-directory','2000-01-01','2000-01-01','running','Bulk Quotes/SEC Frames v7 · full',?)").bind(currentHash()).run();
  try{
   const initialized=await processScanBatch('large-directory');assert.equal(initialized.run.total,15000);assert.equal(initialized.run.stage,1);
@@ -920,7 +925,7 @@ test('15000 directory rows use bounded durable pages and resume quote progress',
   assert.equal(sqlite.prepare("SELECT universe FROM strategy_runs WHERE id='large-directory'").get().universe,'paged-v2');
   await db().prepare("UPDATE strategy_runs SET stage=9,offset=1200 WHERE id='large-directory'").run();
   const scored=await processScanBatch('large-directory');assert.equal(scored.run.offset,1400);assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM fundamental_snapshots WHERE run_id='large-directory'").get().n,200);
- }finally{setUniverse([]);}
+ }finally{setUniverse([]);await showOtherLists();}
 });
 
 test('unified opportunity pages keep incomplete companies in research and never rank them',async()=>{
@@ -1738,6 +1743,101 @@ test('a run captured over more than a week is refused, logged, and readers keep 
  await assert.rejects(readState({runId:refused,limit:5}),error=>error.status===409&&error.code==='evaluation_refused'&&/8\.5 يومًا/.test(error.message),'the scan report of the refused run says why');
  for(const id of [older,refused]){for(const table of ['fundamental_snapshots','opportunity_rankings','opportunity_rank_versions','opportunity_evaluation_jobs','opportunity_rating_versions','diag'])await db().prepare(`DELETE FROM ${table} WHERE run_id=?`).bind(id).run();await db().prepare('DELETE FROM strategy_runs WHERE id=?').bind(id).run();}
  invalidateStateCache();
+});
+
+const dropRuns=async ids=>{for(const id of ids){for(const table of ['fundamental_snapshots','opportunity_rankings','opportunity_rank_versions','opportunity_evaluation_jobs','opportunity_rating_versions','opportunity_run_aggregates','opportunity_rank_projection_versions','diag'])await db().prepare(`DELETE FROM ${table} WHERE run_id=?`).bind(id).run();await db().prepare('DELETE FROM strategy_runs WHERE id=?').bind(id).run();}invalidateStateCache();};
+
+test('a market-size run whose prices are much older than its cutoff is refused even when its rows share one clock',async()=>{
+ const id='price-span-refused',at='2099-03-01T00:00:00.000Z';
+ await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,processed,stage,strategy_hash) VALUES(?,?,?,'complete','Price span · full',2,2,13,?)").bind(id,at,at,currentHash()).run();
+ try{
+  // Every row captured on 20 September; the fixture's price closed 31 August.
+  for(let start=0;start<500;start+=100)await db().batch(Array.from({length:100},(_,offset)=>insertSnapshot(id,{...base,symbol:`PRICE-${String(start+offset).padStart(3,'0')}`,asOf:'2026-09-20T00:00:00.000Z'})));
+  const result=await advanceRunEvaluationsBatch(id,80);assert.equal(result.failed,true);
+  const job=await db().prepare('SELECT error FROM opportunity_evaluation_jobs WHERE run_id=?').bind(id).first();
+  assert.match(job.error,/^price-span: price dates of 500 rows run from 2026-08-31/);assert.match(job.error,/the newest is 20\.\d days before the cutoff/);
+  assert.equal(await db().prepare('SELECT 1 FROM opportunity_rank_versions WHERE run_id=?').bind(id).first(),null,'never published');
+  await assert.rejects(readState({runId:id,limit:5}),error=>error.status===409&&error.code==='evaluation_refused'&&/تواريخ أسعار/.test(error.message));
+ }finally{await dropRuns([id]);}
+});
+
+test('a market-size run that leaves most priced common operating companies unrated is refused at publication',async()=>{
+ const kept='rating-floor-kept',id='rating-floor-refused',sample='rating-floor-sample',count=500;
+ const stamp=(run,at,rows)=>db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,processed,stage,strategy_hash) VALUES(?,?,?,'complete','Rating floor · full',?,?,13,?)").bind(run,at,at,rows,rows,currentHash()).run();
+ // Operating companies with a fresh price but no revenue, earnings or cash flow.
+ const quote={source:'Yahoo Finance quote',url:'https://query1.finance.yahoo.com/v7/finance/quote?symbols=FLOOR',periodEnd:'2026-08-31',availableAt:'2026-08-31T21:00:00.000Z',retrievedAt:'2026-08-31T22:00:00.000Z',confidence:'high',currency:'USD'};
+ const bare={...base,revenue:undefined,netIncome:undefined,fcf:undefined,evSales:undefined,provenance:{...base.provenance,price:quote},opportunityResearch:{financialStrength:{providerStatus:'retrieved',industryModel:'industrial-operating-company',metrics:{},missing:[],conflicts:[],limitations:[],readyForScoring:false}}};
+ const fill=async(run,rows)=>{for(let start=0;start<rows;start+=100)await db().batch(Array.from({length:Math.min(100,rows-start)},(_,offset)=>insertSnapshot(run,{...bare,symbol:`FLOOR-${String(start+offset).padStart(3,'0')}`})));};
+ try{
+  await stamp(kept,'2099-03-01T00:00:00.000Z',1);await insertSnapshot(kept,{...base,symbol:'FLOOR-KEPT'}).run();await finishEvaluation(kept);
+  await stamp(id,'2099-03-02T00:00:00.000Z',count);await fill(id,count);
+  let result=await advanceRunEvaluationsBatch(id,500),ticks=0;while(!result.done&&!result.failed&&ticks++<200)result=await advanceRunEvaluationsBatch(id,500);
+  const job=await db().prepare('SELECT phase,error FROM opportunity_evaluation_jobs WHERE run_id=?').bind(id).first();
+  assert.equal(job.phase,'failed');assert.match(job.error,/^rating-floor: rated 0\.0% \(0 of 500\) of common operating companies with a fresh price; the floor is 50%/);
+  assert.equal(await db().prepare('SELECT 1 FROM opportunity_rank_versions WHERE run_id=?').bind(id).first(),null,'never published');
+  assert.ok(await db().prepare("SELECT 1 FROM diag WHERE run_id=? AND message LIKE 'Not published: rating-floor:%'").bind(id).first());
+  invalidateStateCache();assert.equal((await readState({limit:5})).dataRunId,kept,'readers keep the previous list');
+  await assert.rejects(readState({runId:id,limit:5}),error=>error.status===409&&error.code==='evaluation_refused'&&/50%/.test(error.message));
+  // A small sample is not held to the market floor.
+  await stamp(sample,'2099-03-03T00:00:00.000Z',10);await fill(sample,10);await finishEvaluation(sample);
+ }finally{await dropRuns([kept,id,sample]);}
+});
+
+test('with no published list to keep, a market-size run is published even below the floor',async()=>{
+ const id='rating-floor-first',count=500;
+ await hideOtherLists();
+ try{
+  await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,processed,stage,strategy_hash) VALUES(?,?,?,'complete','Rating floor · full',?,?,13,?)").bind(id,'2099-03-04T00:00:00.000Z','2099-03-04T00:00:00.000Z',count,count,currentHash()).run();
+  for(let start=0;start<count;start+=100)await db().batch(Array.from({length:100},(_,offset)=>insertSnapshot(id,{...base,symbol:`FIRST-${String(start+offset).padStart(3,'0')}`,revenue:undefined,netIncome:undefined,fcf:undefined,evSales:undefined})));
+  await finishEvaluation(id,500);
+  assert.ok(await db().prepare('SELECT 1 FROM opportunity_rank_versions WHERE run_id=?').bind(id).first(),'something to show beats nothing');
+ }finally{await showOtherLists();await dropRuns([id]);}
+});
+
+test('after a rubric change the last list stays on show marked previous method until a current list is published',async()=>{
+ const old='previous-method-run',fresh='current-method-run',oldAt='2099-04-01T00:00:00.000Z',freshAt='2099-04-02T00:00:00.000Z';
+ await hideOtherLists();
+ await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,processed,stage,strategy_hash) VALUES(?,?,?,'complete','Bulk Quotes/older method · full',1,1,13,?)").bind(old,oldAt,oldAt,currentHash()).run();
+ try{
+  await insertSnapshot(old,{...base,symbol:'PREV-A'}).run();
+  await finishEvaluation(old);
+  // Pretend the run and its release were made under an earlier rubric.
+  await db().prepare("UPDATE strategy_runs SET strategy_hash='opportunity:older-hash' WHERE id=?").bind(old).run();
+  await db().prepare("UPDATE opportunity_rank_versions SET rubric_hash='older-hash' WHERE run_id=?").bind(old).run();
+  await db().prepare("UPDATE opportunity_run_aggregates SET rubric_hash='older-hash' WHERE run_id=?").bind(old).run();
+  invalidateStateCache();
+  const shown=await readState({limit:5});
+  assert.equal(shown.dataRunId,old);assert.equal(shown.release.previousMethod,true);assert.equal(shown.release.rubricHash,'older-hash');
+  const again=await readState({runId:old,releaseToken:shown.release.token,limit:5});assert.equal(again.release.previousMethod,true,'its pages stay readable with its own token');
+  const tick=await scheduledScanTick(Date.now(),{reusableBytes:0,filesystemFreeBytes:0});
+  assert.notEqual(tick.evaluationRepair?.runId,old,'an older-method run is never re-rated into an empty list');
+  await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,processed,stage,strategy_hash) VALUES(?,?,?,'complete','Bulk Quotes/current method · full',1,1,13,?)").bind(fresh,freshAt,freshAt,currentHash()).run();
+  await insertSnapshot(fresh,{...base,symbol:'CURR-A'}).run();invalidateStateCache();
+  const pending=await readState({limit:5});assert.equal(pending.dataRunId,old,'the previous list stays until the new one is published');
+  await finishEvaluation(fresh);invalidateStateCache();
+  const current=await readState({limit:5});assert.equal(current.dataRunId,fresh);assert.equal(current.release.previousMethod,false);
+  await assert.rejects(readState({runId:old,releaseToken:shown.release.token,limit:5}),error=>error.status===409,'the older list is no longer offered once replaced');
+ }finally{await showOtherLists();await dropRuns([old,fresh]);}
+});
+
+test('a rubric change starts one fresh full scan at once; the new scan then restores the daily wait',async()=>{
+ const old='rubric-change-old-scan',recent=new Date(Date.now()-60*60_000).toISOString();
+ let created='';
+ await db().prepare("UPDATE strategy_runs SET source='import-hidden:'||source").run();
+ try{
+  await db().prepare("INSERT INTO strategy_runs(id,created_at,updated_at,status,source,total,processed,stage,strategy_hash) VALUES(?,?,?,'complete','Bulk Quotes/SEC Frames · full',1,1,13,'opportunity:older-hash')").bind(old,recent,recent).run();
+  const roomy={reusableBytes:1024**3,filesystemFreeBytes:1024**3};
+  const started=await scheduledScanTick(Date.now(),roomy);
+  assert.notEqual(started.idle,true,'a recent scan under an older method does not hold the new one back');
+  assert.ok(started.run?.id&&started.run.id!==old,'a new full scan starts');
+  created=String(started.run.id);
+  await db().prepare("UPDATE strategy_runs SET status='complete',stage=13,updated_at=? WHERE id=?").bind(recent,created).run();
+  const next=await scheduledScanTick(Date.now(),roomy);
+  assert.equal(next.idle,true,'no loop: the current-method scan restores the 24 h wait');assert.ok(next.nextDueAt);
+ }finally{
+  await db().prepare("UPDATE strategy_runs SET source=substr(source,15) WHERE source LIKE 'import-hidden:%'").run();
+  await dropRuns([old,...(created?[created]:[])]);
+ }
 });
 
 test('an unreadable row clock fails the evaluation job with a clear error instead of an endless pending',async()=>{

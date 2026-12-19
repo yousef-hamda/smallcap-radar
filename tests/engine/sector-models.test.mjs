@@ -381,3 +381,16 @@ test('run capture span: days between the first and last row capture; unreadable 
  assert.equal(runCaptureSpan([]).days,0);
  assert.throws(()=>runCaptureSpan(['2026-10-01T00:00:00Z',null]),RunCutoffError);
 });
+
+test('publication floor counts priced common operating shares by quote date, whatever the quote rights',async()=>{
+ const {releaseRatedShare}=await import('../../.test-build/opportunity-engine.mjs');
+ const cutoff='2026-12-19T01:30:00.000Z',fresh='2026-12-18T21:00:00.000Z';
+ const row=(over)=>({securityType:'common',businessKind:'operating',ratingStatus:'rated',price:10,priceAvailableAt:fresh,...over});
+ const result=releaseRatedShare([
+  row({}),row({ratingStatus:'partial'}),row({ratingStatus:'insufficient'}),row({ratingStatus:'insufficient'}),
+  row({priceAvailableAt:'2026-12-01T21:00:00.000Z'}),// stale quote: not counted
+  row({securityType:'warrant'}),row({businessKind:'bank'}),row({price:null}),row({priceAvailableAt:undefined}),
+ ],cutoff);
+ assert.deepEqual(result,{total:4,scored:2,share:0.5});
+ assert.deepEqual(releaseRatedShare([],cutoff),{total:0,scored:0,share:0});
+});

@@ -58,7 +58,21 @@ export async function publishDirectoryRatings(run:any,pageSize=1000,limit=80,cap
    await d.prepare('UPDATE raw_cache SET payload=? WHERE key=?').bind(JSON.stringify(state),key).run();
   }
   const evaluation=await advanceRunEvaluationsBatch(id,80);
-  if((evaluation as any).failed)throw Error('Directory rating evaluation failed');
+  if((evaluation as any).failed){
+   const job=await d.prepare('SELECT error FROM opportunity_evaluation_jobs WHERE run_id=?').bind(id).first() as any,error=String(job?.error??'');
+   // A release guard refused this list (dates too far apart, or too few
+   // ratings): final for these rows, so the previous list stays without retries.
+   if(/^(capture-span|price-span|rating-floor):/.test(error)){
+    const withheld={...state,done:true,withheld:true,error};
+    await d.batch([
+     d.prepare("UPDATE strategy_runs SET status='failed',error=?,lease_until=0,updated_at=? WHERE id=? AND status='running'").bind(error,new Date().toISOString(),id),
+     d.prepare('UPDATE raw_cache SET payload=? WHERE key=?').bind(JSON.stringify(withheld),key),
+    ]);
+    await log(run.id,'directory-ratings',`Previous list kept: ${error}`);invalidateStateCache();
+    return withheld;
+   }
+   throw Error(`Directory rating evaluation failed${error?`: ${error}`:''}`);
+  }
   if(!evaluation.done)return {...state,blocked:evaluation.busy,evaluationPhase:evaluation.phase,evaluationCursor:evaluation.cursor,done:false};
   state.done=true;
   await d.batch([

@@ -156,3 +156,15 @@ export function runCaptureSpan(captureTimes:readonly unknown[]):{days:number;fir
  const first=Math.min(...times),last=Math.max(...times);
  return {days:(last-first)/86_400_000,first:new Date(first).toISOString(),last:new Date(last).toISOString()};
 }
+/** Share of the oldest dated prices left out of the run's price span: a few
+ * halted or rarely traded listings always carry an old last trade. */
+export const RUN_PRICE_SPAN_IGNORED_SHARE=0.05;
+/** How far apart a run's prices are (newest against the oldest after the
+ * ignored share), and how far its newest price lags the run cutoff. Values
+ * that are not dates are left out; with none, both are 0. */
+export function runPriceSpan(priceDates:readonly unknown[],cutoff:string):{rows:number;days:number;lagDays:number;oldest:string;newest:string}{
+ const times=priceDates.map(value=>typeof value==='string'?Date.parse(value):NaN).filter(Number.isFinite).sort((a,b)=>a-b);
+ if(!times.length)return {rows:0,days:0,lagDays:0,oldest:'',newest:''};
+ const oldest=times[Math.min(times.length-1,Math.floor(times.length*RUN_PRICE_SPAN_IGNORED_SHARE))],newest=times.at(-1)!;
+ return {rows:times.length,days:(newest-oldest)/86_400_000,lagDays:Math.max(0,(Date.parse(cutoff)-newest)/86_400_000),oldest:new Date(oldest).toISOString(),newest:new Date(newest).toISOString()};
+}
