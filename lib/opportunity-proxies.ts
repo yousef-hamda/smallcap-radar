@@ -6,7 +6,7 @@ import {industryGrade} from './industry-grades';
 import {buildOpportunityThesis,type OpportunityThesis} from './opportunity-thesis';
 import {METRIC_DEPENDENCIES,conflictAffectsKeys,modelFactorConflicts} from './opportunity-conflicts';
 import {evidenceAvailabilityFailure,inspectObservation,modelComponents,readCompanyMetrics,type CompanyMetrics,type MetricReading,type MetricReasonCode} from './opportunity-metrics';
-import {RATING_MODELS,RATING_MODEL_LABELS,curveDirection,gradeOnCurve,type BusinessKind,type ComponentSpec,type MetricId,type RatingModelId} from './sector-models';
+import {MODEL_CALIBRATION,RATING_MODELS,RATING_MODEL_LABELS,curveDirection,gradeOnCurve,type BusinessKind,type CalibratedFactor,type ComponentSpec,type MetricId,type RatingModelId} from './sector-models';
 export {conflictAffectsKeys,modelFactorConflicts} from './opportunity-conflicts';
 
 /** Screens hold a label for every code of this closed list. A newer, narrower
@@ -82,8 +82,9 @@ function gradeFactors(original:Snapshot,horizonMonths:number,replayTrace:boolean
   // clean the other parts look: 10 × years of cash (six months → at most 5).
   // A runway built on conflicted cash or cash-flow figures caps nothing.
   const runway=factor.id==='downsideRisk'&&applicable&&!conflictAffectsKeys(conflicts,METRIC_DEPENDENCIES.runway)?metrics.read('runway'):null;
-  const cap=runway&&runway.value!==null&&runway.value<1?{grade:hundredths(10*Math.max(0,runway.value)),years:runway.value,sources:runway.sources}:undefined;
-  output[factor.id]=factorEvidence(factor.id,graded,conflicts,metrics.model,applicable,cap);
+  const runwayCap=runway&&runway.value!==null&&runway.value<1?{grade:hundredths(10*Math.max(0,runway.value)),years:runway.value,sources:runway.sources}:undefined;
+  const marketCap=factor.id==='downsideRisk'&&applicable?marketRiskCap(snapshot):undefined;
+  output[factor.id]=factorEvidence(factor.id,graded,conflicts,metrics.model,applicable,runwayCap,marketCap);
   availability?.push({factorId:factor.id,factorWeight:factor.weight,applicable,components:graded.map(item=>({
    componentId:item.spec.id,label:item.spec.label,weight:item.spec.weight,optional:!!item.spec.optional,
    state:item.grade!==null?'usable':applicable&&!item.blocked?'missing':'withheld',gradeState:item.grade===null?'unavailable':item.grade===0?'zero':'positive',
@@ -114,20 +115,42 @@ function inputReasons(snapshot:Snapshot,item:Graded):AvailabilityReason[] {
 }
 const INSPECTED=new Set(['price','marketCap','revenue','netIncome','fcf','cash','debt','return12m','low52w','high52w','ma30w','dilution','revenueGrowth','grossMargin','operatingMarginTrend']);
 
-function factorEvidence(id:OpportunityFactorId,graded:Graded[],conflicts:string[],model:RatingModelId|null,applicable:boolean,cap?:{grade:number;years:number;sources:Provenance[]}):OpportunityEvidence {
+type MarketRiskCap={grade:number;reasons:Array<{id:'collapse'|'size'|'sub-dollar';value:number;grade:number}>;sources:Provenance[]};
+/** The balance sheet cannot show the risk the market already priced: a share
+ * that lost most of its value in a year, a company worth a few million dollars,
+ * or a price under the $1 exchange minimum. Each caps downside risk:
+ * 12-month return −50% → 10, −75% → 5, −90% → 2; market value $5M → 0,
+ * $22M → 5, $100M → 10 (logarithmic); a price under $1 → 3. */
+export const MARKET_RISK_CAP={collapseFrom:-.5,sizeFloor:5e6,sizeFull:100e6,subDollarGrade:3} as const;
+function marketRiskCap(snapshot:Snapshot):MarketRiskCap|undefined {
+ const reasons:MarketRiskCap['reasons']=[],sources:Provenance[]=[];
+ const read=(key:string)=>{const item=inspectObservation(snapshot,key);if(item.value!==null&&snapshot.provenance?.[key])sources.push(snapshot.provenance[key]);return item.value;};
+ const yearReturn=read('return12m');
+ if(yearReturn!==null&&yearReturn<MARKET_RISK_CAP.collapseFrom)reasons.push({id:'collapse',value:yearReturn,grade:hundredths(Math.max(0,Math.min(10,20*(1+yearReturn))))});
+ const size=read('marketCap');
+ if(size!==null&&size>0&&size<MARKET_RISK_CAP.sizeFull)reasons.push({id:'size',value:size,grade:hundredths(Math.max(0,Math.min(10,10*Math.log(size/MARKET_RISK_CAP.sizeFloor)/Math.log(MARKET_RISK_CAP.sizeFull/MARKET_RISK_CAP.sizeFloor))))});
+ const price=read('price');
+ if(price!==null&&price>0&&price<1)reasons.push({id:'sub-dollar',value:price,grade:MARKET_RISK_CAP.subDollarGrade});
+ return reasons.length?{grade:Math.min(...reasons.map(item=>item.grade)),reasons,sources:[...new Map(sources.map(source=>[JSON.stringify(source),source])).values()]}:undefined;
+}
+const MARKET_RISK_TEXT={collapse:(value:number)=>`السعر هبط ${Math.round(-value*100)}% خلال سنة`,size:(value:number)=>`القيمة السوقية ${(value/1e6).toFixed(1)} مليون دولار فقط`,'sub-dollar':(value:number)=>`السعر ${value.toFixed(2)} دولار، أقل من الحد الأدنى للإدراج`};
+
+function factorEvidence(id:OpportunityFactorId,graded:Graded[],conflicts:string[],model:RatingModelId|null,applicable:boolean,cap?:{grade:number;years:number;sources:Provenance[]},market?:MarketRiskCap):OpportunityEvidence {
  const observed=graded.filter(item=>item.grade!==null),weight=(items:Graded[])=>items.reduce((sum,item)=>sum+observedShare(item),0);
  // Optional parts join both sides only when reported; parts that had partial
  // data (Piotroski checks) count for the share that was actually observed.
  const obtainable=graded.filter(item=>!item.spec.optional||item.grade!==null).reduce((sum,item)=>sum+item.spec.weight,0),found=weight(observed);
  const coveragePct=obtainable?Math.floor(found/obtainable*10000+1e-7)/100:0;
+ // Applied before the risk caps: a cap is a ceiling for every family.
+ const calibration=model&&applicable?MODEL_CALIBRATION[model][id as CalibratedFactor]??0:0;
  const missing=graded.filter(item=>item.grade===null&&!item.spec.optional).map(item=>item.spec.label);
  return {
-  score:found?Math.min(hundredths(observed.reduce((sum,item)=>sum+item.grade!*observedShare(item),0)/found),cap?.grade??10):0,
+  score:found?Math.min(hundredths(Math.max(0,Math.min(10,observed.reduce((sum,item)=>sum+item.grade!*observedShare(item),0)/found+calibration))),cap?.grade??10,market?.grade??10):0,
   proxy:true,coveragePct,confidence:'low',conflicts,
-  sources:[...new Map(observed.flatMap(item=>item.reading.sources).map(source=>[JSON.stringify(source),source] as const)).values()],
+  sources:[...new Map([...observed.flatMap(item=>item.reading.sources),...(market&&found?market.sources:[])].map(source=>[JSON.stringify(source),source] as const)).values()],
   rationale:!applicable?'لا يوجد نموذج مالي مناسب لهذه الورقة، فلا تُحسب لها درجة.'
-   :`${RATING_MODEL_LABELS[model!]}. المدخلات المتاحة ${coveragePct}% من المدخلات الممكنة لهذا العامل، والدرجة محسوبة من المتاح فقط.${missing.length?` غير متاح: ${missing.join('، ')}.`:''}${conflicts.length?' حُجبت الأجزاء التي تتعارض مصادرها.':''}${cap&&found?` النقد يكفي أقل من سنة بمعدل الحرق الحالي، فالحد الأعلى ${cap.grade}/10.`:''}`,
-  calculation:{rubricId:`${id}-model-v6-sector`,inputs:[{name:'model',value:model??'none'},...(cap?[{name:'runway-cap:years',value:shown(cap.years)},{name:'runway-cap:grade',value:cap.grade}]:[]),...graded.flatMap(item=>[
+   :`${RATING_MODEL_LABELS[model!]}. المدخلات المتاحة ${coveragePct}% من المدخلات الممكنة لهذا العامل، والدرجة محسوبة من المتاح فقط.${missing.length?` غير متاح: ${missing.join('، ')}.`:''}${conflicts.length?' حُجبت الأجزاء التي تتعارض مصادرها.':''}${cap&&found?` النقد يكفي أقل من سنة بمعدل الحرق الحالي، فالحد الأعلى ${cap.grade}/10.`:''}${calibration&&found?` معايرة النموذج ${calibration>0?'+':''}${calibration} لأن معايير هذه الفئة أسخى من معايير الشركات التشغيلية.`:''}${market&&found?` مخاطر السوق: ${market.reasons.map(item=>MARKET_RISK_TEXT[item.id](item.value)).join('، ')}؛ الحد الأعلى ${market.grade}/10.`:''}`,
+  calculation:{rubricId:`${id}-model-v7-sector`,inputs:[{name:'model',value:model??'none'},...(calibration?[{name:'model-calibration',value:calibration}]:[]),...(cap?[{name:'runway-cap:years',value:shown(cap.years)},{name:'runway-cap:grade',value:cap.grade}]:[]),...(market?[...market.reasons.flatMap(item=>[{name:`market-risk-cap:${item.id}`,value:shown(item.value)},{name:`market-risk-cap:${item.id}:grade`,value:item.grade}]),{name:'market-risk-cap:grade',value:market.grade}]:[]),...graded.flatMap(item=>[
    {name:`${item.spec.id}:weight`,value:item.spec.weight},
    {name:`${item.spec.id}:grade`,value:item.grade===null?!applicable?'not-applicable':item.blocked?'withheld-conflict':`missing:${item.reading.reason??'component-requirement-unmet'}`:shown(item.grade)},
    ...(item.grade===null?[]:[
@@ -149,7 +172,7 @@ function unverifiedCatalysts(snapshot:Snapshot,horizonMonths:number):Opportunity
  show('revenueGrowth','unverified:revenue-growth',snapshot.revenueGrowth);
  show('backlog','unverified:backlog',snapshot.backlog?.amount,snapshot.backlog?.currency);
  show('nextEarnings','unverified:next-earnings',snapshot.nextEarnings);
- return {score:0,proxy:true,coveragePct:0,confidence:'low',sources,conflicts:[],calculation:{rubricId:'catalysts-model-v6-sector',inputs},
+ return {score:0,proxy:true,coveragePct:0,confidence:'low',sources,conflicts:[],calculation:{rubricId:'catalysts-model-v7-sector',inputs},
   rationale:`لا يوجد حدث مستقبلي جوهري موثق ومراجَع خلال ${horizonMonths} شهرًا، لذلك هذا العامل خارج الدرجة ولا يخفضها. ${inputs.length>1?'المعلومات المعروضة غير متحقق منها ولا تمنح نقاطًا.':''}`.trim()};
 }
 export type {MetricId};

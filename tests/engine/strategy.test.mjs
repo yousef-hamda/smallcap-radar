@@ -609,7 +609,7 @@ test('earnings-quality rubric reconciles three years and eight quarters into sou
  const result=scoreEarningsQuality(earningsInput());assert.equal(result.score,9.2);assert.deepEqual(result.subScores,{growth:8,cashConversion:10,operatingPersistence:10,sbcBurden:8,accountingTransparency:10});assert.equal(result.calculation.rubricId,'earnings-quality-v1');assert.equal(result.sources.length,68);assert.equal(result.confidence,'medium');
  const evidence=opportunityEvidence();evidence.earningsQuality=result;
  // Replaced: a calculator over the same SEC numbers confirms sourcing but the sector model grades every company.
- const quality=evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='earningsQuality');assert.equal(quality.evidenced,true);assert.equal(quality.coveragePct,100);assert.equal(quality.calculation.rubricId,'earningsQuality-model-v6-sector');
+ const quality=evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='earningsQuality');assert.equal(quality.evidenced,true);assert.equal(quality.coveragePct,100);assert.equal(quality.calculation.rubricId,'earningsQuality-model-v7-sector');
 });
 test('earnings-quality rubric withholds incomplete, stale, future, misaligned and inconsistent reporting-period inputs',()=>{
  const input=earningsInput();assert.equal(scoreEarningsQuality({...input,quarterly:input.quarterly.slice(1)}).score,null);
@@ -657,7 +657,7 @@ test('technical-timing rubric uses completed split-adjusted multi-timeframe bars
  const result=scoreTechnicalTiming(technicalInput());assert.ok(result.score>7);assert.equal(result.calculation.rubricId,'technical-timing-v3-flat-rsi-neutral');assert.equal(result.indicators.ma200, result.indicators.ma200);assert.ok(result.indicators.relativeStrength63d>0);
  const evidence=opportunityEvidence();evidence.technicalTiming=result;
  // Replaced: same-input calculators no longer substitute their grade for the model grade.
- const timing=evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='technicalTiming');assert.equal(timing.evidenced,true);assert.equal(timing.calculation.rubricId,'technicalTiming-model-v6-sector');
+ const timing=evaluateOpportunity(opportunitySnapshot,evidence).factors.find(factor=>factor.id==='technicalTiming');assert.equal(timing.evidenced,true);assert.equal(timing.calculation.rubricId,'technicalTiming-model-v7-sector');
 });
 test('technical-timing rubric refuses partial bars, weekend points, unadjusted splits, thin history and unaligned benchmarks',()=>{
  const input=technicalInput();assert.equal(scoreTechnicalTiming({...input,splitAdjusted:false}).score,null);
@@ -943,7 +943,7 @@ test('snapshot SEC earnings history contributes only the quantified earnings sub
  const dossier=opportunityDossierFromSnapshot(snapshot);assert.equal(dossier.earningsQualityPartial.annual.length,3);assert.equal(dossier.earningsQualityPartial.quarterly.length,8);assert.equal(dossier.earningsQualityPartial.gaapNonGaapBridgeReview,undefined);
  const result=evaluateOpportunityDossier(snapshot,dossier),factor=result.factors.find(item=>item.id==='earningsQuality');
  // Replaced: the SEC calculator marks the factor as source-reviewed (85%) while the sector model supplies the grade.
- assert.equal(factor.evidenced,true);assert.equal(factor.complete,false);assert.equal(factor.coveragePct,85);assert.equal(factor.calculation.rubricId,'earningsQuality-model-v6-sector');assert.equal(result.researchState,'needs-research');
+ assert.equal(factor.evidenced,true);assert.equal(factor.complete,false);assert.equal(factor.coveragePct,85);assert.equal(factor.calculation.rubricId,'earningsQuality-model-v7-sector');assert.equal(result.researchState,'needs-research');
 });
 test('unresolved SEC concept conflicts withhold provisional earnings points and operating priority signals',()=>{
  const history=earningsInput();
@@ -980,7 +980,7 @@ test('SEC financial-strength adapter derives only aligned debt, maturity, intere
  const partialScore=scoreFinancialStrengthPartial(partialAssessment);assert.equal(partialScore.coveragePct,70);assert.ok(partialScore.score>0);assert.match(partialScore.rationale,/70%.*unavailable dimensions remain uncovered/);
  const partialSnapshot={...opportunitySnapshot,opportunityResearch:{financialStrength:{providerStatus:'retrieved',industryModel:'industrial-operating-company',metrics:{...partialAssessment},missing:['interest is missing'],conflicts:[],limitations:[],readyForScoring:false}}};
  const partialEvaluation=evaluateOpportunityDossier(partialSnapshot,opportunityDossierFromSnapshot(partialSnapshot)),partialFactor=partialEvaluation.factors.find(item=>item.id==='financialStrength');
- assert.equal(partialFactor.coveragePct,70);assert.equal(partialFactor.calculation.rubricId,'financialStrength-model-v6-sector');assert.equal(partialFactor.complete,false);assert.equal(partialEvaluation.sourceEligible,false);
+ assert.equal(partialFactor.coveragePct,70);assert.equal(partialFactor.calculation.rubricId,'financialStrength-model-v7-sector');assert.equal(partialFactor.complete,false);assert.equal(partialEvaluation.sourceEligible,false);
  const incomplete=structuredClone(payload);delete incomplete.facts['us-gaap'].LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo;
  const missingMaturity=buildSecFinancialStrengthInputs(cik,incomplete,asOf,'2026-09-30T11:00:00.000Z',earnings,'industrial-operating-company');
  assert.equal(missingMaturity.assessment,undefined);assert.match(missingMaturity.missing.join(' '),/year-two debt maturities/);

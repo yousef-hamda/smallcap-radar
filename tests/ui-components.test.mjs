@@ -663,6 +663,7 @@ test('a listing without a score shows words, never zero, and no text suggests a 
  const render=(evaluation,securityType)=>renderToStaticMarkup(React.createElement(RatingScore,{evaluation,securityType}));
  const full=render({score:81.234,ratingStatus:'rated',dataCoveragePct:92});assert.match(full,/81\.23/);assert.match(full,/تغطية البيانات 92%/);assert.doesNotMatch(full,/بيانات جزئية/);
  const partial=render({score:60,ratingStatus:'partial',dataCoveragePct:70});assert.match(partial,/60\.00/);assert.match(partial,/بيانات جزئية/);
+ const thin=render({score:72,ratingStatus:'partial',ratingLimit:'thin-trading',dataCoveragePct:96});assert.match(thin,/72\.00/);assert.match(thin,/تداول ضعيف/);assert.doesNotMatch(thin,/بيانات جزئية/,'full data is never called partial data');
  const none=render({score:0,ratingStatus:'insufficient',dataCoveragePct:30});assert.match(none,/لا تتوفر بيانات كافية/);assert.doesNotMatch(none,/0\.00|\/ 100/);
  const warrant=render({score:0,ratingStatus:'not-rated'},'warrant');assert.match(warrant,/غير مقيَّم/);assert.match(warrant,/Warrant/);assert.doesNotMatch(warrant,/0\.00|\/ 100/);
  assert.equal(new Set(['warrant','preferred','unit','right','common'].map(notRatedReason)).size,5);

@@ -9,8 +9,10 @@ const securityReason:Record<string,string>={
 };
 /** Why a listing has no rating, in plain words. */
 export const notRatedReason=(securityType?:string)=>securityReason[securityType??'']??'هذه الورقة ليست سهم شركة يمكن تقييمه بهذا النموذج.';
-type Rated=Pick<OpportunityEvaluation,'score'|'ratingStatus'|'dataCoveragePct'|'modelInputCoveragePct'>&{ratingNote?:string;factors?:ReadonlyArray<Pick<OpportunityEvaluation['factors'][number],'weight'|'excluded'|'effectiveWeight'>>};
+type Rated=Pick<OpportunityEvaluation,'score'|'ratingStatus'|'dataCoveragePct'|'modelInputCoveragePct'|'ratingLimit'>&{ratingNote?:string;factors?:ReadonlyArray<Pick<OpportunityEvaluation['factors'][number],'weight'|'excluded'|'effectiveWeight'>>};
 export const scoreText=(evaluation:Rated)=>{const score=displayScore(evaluation);return score==null?ratingStatusText[ratingStatusOf(evaluation)]:`${score.toFixed(2)} / 100`;};
+/** The mark beside a score that ranks with partial ratings, and why. */
+export const partialMarkText=(evaluation:Pick<Rated,'ratingLimit'>)=>evaluation.ratingLimit==='thin-trading'?'تداول ضعيف':ratingStatusText.partial;
 /** Ratings saved before the status contract keep the figure they were shown with. */
 export const coverageText=(evaluation:Rated)=>evaluation.dataCoveragePct!==undefined?`تغطية البيانات ${evaluation.dataCoveragePct.toFixed(0)}%`:`مدخلات التقييم الآلي ${(evaluation.modelInputCoveragePct??0).toFixed(0)}%`;
 
@@ -18,7 +20,7 @@ export const coverageText=(evaluation:Rated)=>evaluation.dataCoveragePct!==undef
 export function RatingScore({evaluation,securityType}:{evaluation:Rated;securityType?:string}){
  const score=displayScore(evaluation),status=ratingStatusOf(evaluation),outside=evaluation.factors?.filter(factor=>isExcludedFactor(factor as Factor)).length??0;
  if(score==null)return <div className="opportunity-score no-score"><b>{ratingStatusText[status]}</b><em>{status==='not-rated'?evaluation.ratingNote||notRatedReason(securityType):coverageText(evaluation)}</em></div>;
- return <div className="opportunity-score"><div className="score-line"><strong>{score.toFixed(2)}</strong><span>/ 100</span></div><em>{evaluation.dataCoveragePct!==undefined?coverageText(evaluation):'درجة التقييم الموزونة'}{outside>0&&` · ${outside} من ${evaluation.factors!.length} عوامل خارج الدرجة`}</em>{status==='partial'&&<b className="partial-mark">{ratingStatusText.partial}</b>}</div>;
+ return <div className="opportunity-score"><div className="score-line"><strong>{score.toFixed(2)}</strong><span>/ 100</span></div><em>{evaluation.dataCoveragePct!==undefined?coverageText(evaluation):'درجة التقييم الموزونة'}{outside>0&&` · ${outside} من ${evaluation.factors!.length} عوامل خارج الدرجة`}</em>{status==='partial'&&<b className="partial-mark">{partialMarkText(evaluation)}</b>}</div>;
 }
 
 type Factor=OpportunityEvaluation['factors'][number];

@@ -18,7 +18,10 @@ const SIC={operating:3571,bank:6022,insurer:6331,reit:6798,utility:4911,financia
 
 /** One synthetic issuer: aligned SEC facts, a fresh quote, chart signals and a
  * split-reviewed one-year share change. */
-function company({sic=3571,current,prior={},cap,dilution=0,price=10,trend=1,deathSpiral='clean',annualNetIncome,securityType='common'}){
+// Amounts are in millions of dollars, so the market-risk size cap sees real company sizes; every ratio is unchanged.
+const millions=values=>Object.fromEntries(Object.entries(values).map(([key,value])=>[key,typeof value==='number'?value*1e6:value]));
+function company({sic=3571,current:currentM,prior:priorM={},cap:capM,dilution=0,price=10,trend=1,deathSpiral='clean',annualNetIncome:annualM,securityType='common'}){
+ const current=millions(currentM),prior=millions(priorM),cap=capM*1e6,annualNetIncome=annualM?.map(item=>({...item,value:item.value*1e6}));
  const facts={version:'sec-model-facts-v1',cik:1,unit:'USD',basis:'annual',start:'2025-07-01',end:'2026-06-30',priorEnd:'2025-06-30',availableAt:'2026-08-01T23:59:59Z',retrievedAt:asOf,current,prior,tags:{},
   annualNetIncome:annualNetIncome??[{end:'2024-06-30',value:prior.netIncome??current.netIncome},{end:'2025-06-30',value:prior.netIncome??current.netIncome}],
   result:{basis:'quarter',end:'2026-06-30',priorEnd:'2025-06-30',netIncome:current.netIncome/4,priorNetIncome:(prior.netIncome??current.netIncome)/4,tag:'NetIncomeLoss',availableAt:'2026-08-01T23:59:59Z'},conflicts:[]};
@@ -67,7 +70,8 @@ test('every sector model rates a strong synthetic company well above a weak one 
   const good=evaluateOpportunity(strong()),bad=evaluateOpportunity(weak());
   assert.equal(good.ratingModel,model,`${model}: strong model`);assert.equal(bad.ratingModel,model,`${model}: weak model`);
   assert.notEqual(good.ratingStatus,'insufficient',`${model} strong coverage ${good.dataCoveragePct}`);assert.notEqual(bad.ratingStatus,'insufficient',`${model} weak coverage ${bad.dataCoveragePct}`);
-  assert.ok(good.score>=60,`${model} strong ${good.score}`);assert.ok(bad.score<=35,`${model} weak ${bad.score}`);
+  // Family calibration lowers the generous financial models by up to about 8 points.
+  assert.ok(good.score>=55,`${model} strong ${good.score}`);assert.ok(bad.score<=35,`${model} weak ${bad.score}`);assert.ok(good.score-bad.score>=40,`${model} gap ${good.score-bad.score}`);
   for(const result of [good,bad]){assert.equal(isCurrentOpportunityEvaluation(result),true);assert.equal(result.factors.find(item=>item.id==='catalysts').excluded,true);assert.ok(result.factors.every(item=>item.excluded===(item.effectiveWeight===0)&&Array.isArray(item.missingInputs)));assert.doesNotMatch(result.ratingNote,/احتمال (?!ربح)/);assert.match(result.ratingNote,/ليست احتمال ربح/);}
  }
 });
@@ -296,7 +300,7 @@ test('the published spec records the constants the code applies, and they change
  const {OPPORTUNITY_SPEC}=await import('../../.test-build/opportunity-spec.mjs');
  const {ASSET_HOLDING_SHARE}=await import('../../.test-build/opportunity-metrics.mjs');
  assert.equal(OPPORTUNITY_SPEC.peerShrinkIssuers,PEER_SHRINK_ISSUERS);assert.equal(OPPORTUNITY_SPEC.minimumIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS);assert.equal(OPPORTUNITY_SPEC.assetHoldingShare,ASSET_HOLDING_SHARE);
- assert.equal(OPPORTUNITY_SPEC.version,'2.2.0-sector-models');
+ assert.equal(OPPORTUNITY_SPEC.version,'2.3.0-fair-calibration');
 });
 
 // Guards the rubric hash against code-only changes. If this fails, a change to
@@ -309,7 +313,7 @@ test('the rating-code fingerprint is pinned to RUBRIC_CODE_VERSION',async()=>{
  const curves=Object.entries(CURVES).map(([id,curve])=>[id,[-1e9,-1,-.1,0,.01,.05,.1,.2,.5,1,2,5,20,1e9].map(x=>gradeOnCurve(curve,x))]);
  const metrics=[operating.strong(),operating.weak(),company({cap:500,current:{revenue:100,netIncome:-10,operatingCashFlow:30,cash:100,assets:300,equity:200}})].map(row=>{const read=readCompanyMetrics(row);return [read.model,read.kind,Object.keys(RATING_MODELS).length,...['sales-multiple','fcf-yield','cash-debt','fcf-margin','runway','profit-margin','cash-conversion','gross-margin','growth','price-sales','book-yield'].map(id=>{const item=read.read(id);return [item.value,item.grade??null,item.reason??null];})];});
  const text=JSON.stringify([kinds,curves,metrics]);let hash=2166136261;for(const character of text){hash^=character.charCodeAt(0);hash=Math.imul(hash,16777619);}
- assert.deepEqual([RUBRIC_CODE_VERSION,(hash>>>0).toString(16)],[4,'9b8fbfc0']);
+ assert.deepEqual([RUBRIC_CODE_VERSION,(hash>>>0).toString(16)],[5,'9b8fbfc0']);
 });
 
 test('scan path: an ordinary operating company with SEC facts and a submissions SIC is rated, not insufficient',async()=>{
@@ -393,4 +397,59 @@ test('publication floor counts priced common operating shares by quote date, wha
  ],cutoff);
  assert.deepEqual(result,{total:4,scored:2,share:0.5});
  assert.deepEqual(releaseRatedShare([],cutoff),{total:0,scored:0,share:0});
+});
+
+test('market risk caps downside risk for a collapsed, tiny or sub-dollar share and leaves an ordinary share alone',()=>{
+ const downside=row=>evaluateOpportunity(row).factors.find(item=>item.id==='downsideRisk');
+ const healthy=downside(operating.strong());
+ assert.equal(healthy.calculation.inputs.some(item=>item.name.startsWith('market-risk-cap')),false,'a $3B share with a rising price has no market cap on risk');
+ // Same balance sheet, but the price lost 95% in a year and the company is worth $4M at $0.60.
+ const collapsed=operating.strong();Object.assign(collapsed,{price:.6,marketCap:4e6,return12m:-.95,ma30w:2,low52w:.5,high52w:14});
+ const capped=downside(collapsed),inputs=Object.fromEntries(capped.calculation.inputs.map(item=>[item.name,item.value]));
+ assert.equal(inputs['market-risk-cap:collapse:grade'],1,'−95% in a year: 20 × 0.05 = 1');
+ assert.equal(inputs['market-risk-cap:size:grade'],0,'$4M is below the $5M floor');
+ assert.equal(inputs['market-risk-cap:sub-dollar:grade'],3);
+ assert.equal(inputs['market-risk-cap:grade'],0);assert.equal(capped.score,0);
+ assert.match(capped.rationale,/مخاطر السوق: السعر هبط 95% خلال سنة/);
+ // The cap is continuous in size: $22M sits near the middle of the $5M–$100M log scale.
+ const small=operating.strong();Object.assign(small,{marketCap:22e6});
+ const middle=Object.fromEntries(downside(small).calculation.inputs.map(item=>[item.name,item.value]))['market-risk-cap:size:grade'];
+ assert.ok(middle>4.8&&middle<5.2,`$22M grades ${middle}`);
+});
+
+test('a share below the liquidity minimum keeps its score but ranks with partial ratings, judged by date not by feed rights',()=>{
+ const withVolume=(value,availableAt='2026-10-02T21:00:00Z')=>{const row=operating.strong();row.medianDollarVolume20d=value;row.provenance.medianDollarVolume20d={...quote,rightsStatus:'unknown',availableAt,tag:'20-session median dollar volume'};return evaluateOpportunity(row);};
+ const liquid=withVolume(2e6),thin=withVolume(40e3),stale=withVolume(40e3,'2026-09-01T21:00:00Z');
+ assert.equal(liquid.ratingStatus,'rated');assert.equal(liquid.ratingLimit,undefined);
+ assert.equal(thin.ratingStatus,'partial');assert.equal(thin.ratingLimit,'thin-trading');
+ assert.equal(thin.score,liquid.score,'thin trading moves the rank, not the score');
+ assert.match(thin.ratingNote,/التداول ضعيف: الوسيط اليومي 40 ألف دولار/);
+ assert.equal(isCurrentOpportunityEvaluation(thin),true);
+ assert.equal(stale.ratingStatus,'rated','an old volume figure proves nothing about today');
+ assert.equal(ratingArithmeticValid({...liquid,ratingLimit:'thin-trading'}),false,'the limit must come with partial');
+ assert.equal(ratingArithmeticValid({...thin,ratingLimit:undefined}),false,'partial with full data needs its reason');
+});
+
+test('family calibration lowers the generous financial models before the risk caps and never raises a family',async()=>{
+ const {MODEL_CALIBRATION}=await import('../../.test-build/sector-models.mjs');
+ for(const [model,table] of Object.entries(MODEL_CALIBRATION))for(const [factor,value] of Object.entries(table))assert.ok(value<=0,`${model} ${factor} ${value}`);
+ assert.deepEqual(Object.values(MODEL_CALIBRATION.operating),[0,0,0,0,0]);assert.deepEqual(Object.values(MODEL_CALIBRATION['loss-making']),[0,0,0,0,0]);
+ const bank=evaluateOpportunity(MODELS.bank.strong()),valuation=bank.factors.find(item=>item.id==='valuation');
+ assert.equal(valuation.calculation.inputs.find(item=>item.name==='model-calibration').value,MODEL_CALIBRATION.bank.valuation);
+ assert.match(valuation.rationale,/معايرة النموذج -1.1/);
+ assert.equal(bank.factors.find(item=>item.id==='technicalTiming').calculation.inputs.some(item=>item.name==='model-calibration'),false,'timing is not calibrated');
+ assert.equal(evaluateOpportunity(operating.strong()).factors.some(item=>item.calculation.inputs.some(input=>input.name==='model-calibration')),false);
+});
+
+test('digital assets reported in two parts are added up, so a crypto treasury is an asset holder',()=>{
+ const fact=(end,val,extra={})=>({end,val,filed:'2026-11-05',form:'10-Q',accn:'0001-26-000001',fy:2027,fp:'Q1',...extra});
+ const flow=(val)=>[fact('2026-09-30',val,{start:'2025-10-01'})];
+ const payload={cik:2078856,entityName:'Treasury Co',facts:{'us-gaap':{
+  Assets:{units:{USD:[fact('2026-09-30',3764e6)]}},
+  CryptoAssetFairValueCurrent:{units:{USD:[fact('2026-09-30',1000e6)]}},CryptoAssetFairValueNoncurrent:{units:{USD:[fact('2026-09-30',2505e6)]}},
+  NetIncomeLoss:{units:{USD:flow(300e6)}},Revenues:{units:{USD:flow(9e6)}},StockholdersEquity:{units:{USD:[fact('2026-09-30',3500e6)]}},
+ }}};
+ const facts=buildSecModelFacts(2078856,payload,'2026-12-18T21:00:00Z','2026-12-18T20:00:00Z','financial');
+ assert.ok(facts,'facts build');assert.equal(facts.current.digitalAssets,3505e6);
+ assert.equal(facts.tags.digitalAssets,'CryptoAssetFairValueCurrent+CryptoAssetFairValueNoncurrent');
 });

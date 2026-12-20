@@ -5,7 +5,7 @@ import type {OpportunityEvaluation} from './opportunity-engine';
  * Everything a company file shows is loaded by `/api/company` when it opens. */
 // `acquiredAt` is the row's own capture time; `asOf` is its run's rating cutoff.
 const snapshotFields=['symbol','name','nameAr','asOf','acquiredAt','cik','securityType','listingStatus','exchange','sector','sectorAr','industry','industryAr','price','dailyChange','marketCap'] as const;
-const evaluationFields=['strategy','version','hash','asOf','score','ratingStatus','dataCoveragePct','snapshotHash','evaluationHash','state','status','researchState','rankingEligible','modelInputCoveragePct','coveragePct','confidence','horizonMonths','ratingNote'] as const;
+const evaluationFields=['strategy','version','hash','asOf','score','ratingStatus','ratingLimit','dataCoveragePct','snapshotHash','evaluationHash','state','status','researchState','rankingEligible','modelInputCoveragePct','coveragePct','confidence','horizonMonths','ratingNote'] as const;
 // `excluded` marks a factor kept outside the score; the browser checks the rest.
 // `missingInputs` stays in the company file: up to eight names per factor would
 // multiply the list payload.

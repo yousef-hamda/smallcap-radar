@@ -59,12 +59,12 @@ test('intrinsic sensitivities use owner cash flow and a conservative earnings cr
  const [bear,base,bull]=thesis.valuation.scenarios;assert(bear.valuePerSecurity<=base.valuePerSecurity&&base.valuePerSecurity<=bull.valuePerSecurity);
  for(const item of thesis.valuation.scenarios){assert.equal(item.equityValue,Math.min(item.cashflowValue,item.earningsValue));assert.equal(item.upside,item.valuePerSecurity/s.price-1);assert.equal(item.discount,1-s.price/item.valuePerSecurity);}
  assert.notEqual(base.upside,base.discount);assert(intrinsicValuationGrade(thesis)>=0);
- const evaluation=evaluateOpportunity(s);assert.equal(evaluation.factors[0].calculation.rubricId,'valuation-model-v6-sector');assert(evaluation.factors[0].calculation.inputs.some(item=>item.name==='base:intrinsic estimate'));assert.equal(evaluation.thesis.action,'research-required');
+ const evaluation=evaluateOpportunity(s);assert.equal(evaluation.factors[0].calculation.rubricId,'valuation-model-v7-sector');assert(evaluation.factors[0].calculation.inputs.some(item=>item.name==='base:intrinsic estimate'));assert.equal(evaluation.thesis.action,'research-required');
  // Replaced: research/opportunity-grade-replay.mjs reproduces only the v5 rubric; a v6 trace is reported as unsupported, never as verified.
  const proxy=proxyOpportunityEvidence(s).valuation;assert.equal(proxy.calculation.replayContext.schemaVersion,'opportunity-valuation-factor-replay-v2');assert.notEqual(replayOpportunityFactor('valuation',{...proxy,featureValue:proxy.score/10}).status,'verified');
 });
 
-test('intrinsic valuation recognizes a break-even bear case without changing factor weights',()=>{
+test('intrinsic valuation is a continuous grade of modeled value against price',()=>{
  const snapshot=valuationFixture(),thesis=buildOpportunityThesis(snapshot);
  assert.equal(thesis.valuation.status,'available');
  const grade=(bear,base)=>{
@@ -73,14 +73,14 @@ test('intrinsic valuation recognizes a break-even bear case without changing fac
   scenario.valuation.scenarios[1].upside=base;
   return intrinsicValuationGrade(scenario);
  };
- assert.equal(grade(-.5,.5),2,'a 50% bear loss gets no protection credit');
- assert.equal(grade(-.25,.5),5,'partial bear protection gets partial credit');
- assert.equal(grade(0,0),0,'bear protection alone cannot make a zero-upside valuation');
- assert.equal(grade(0,.01),.12,'near-zero base upside only earns near-zero credit');
- assert.equal(grade(0,.25),3.5,'half the base-upside hurdle gives half the combined grade');
- assert.equal(grade(0,.5),8,'a break-even bear case clears the conservative required return');
- assert.equal(grade(.25,.5),8,'bear gains cannot exceed the fixed 60% component');
- assert.equal(grade(0,1),10,'full factor grade is attainable with sourced scenario economics');
+ // 60% from base value ÷ price, 40% from bear value ÷ price, both continuous.
+ assert.equal(grade(-.5,.5),6.6,'a 50% bear loss keeps only a small protection credit');
+ assert.equal(grade(-.25,.5),8,'partial bear protection gets partial credit');
+ assert.equal(grade(0,0),7.9,'a fairly priced company with a break-even bear case grades high, not zero');
+ assert.equal(grade(-.5,-.5),3,'a price twice the base value grades low');
+ assert.equal(grade(-.8,-.8),0,'a price five times the base value grades zero');
+ assert.equal(grade(0,1),10,'full grade needs a base value twice the price and a protected bear case');
+ assert(grade(-.5,-.3)<grade(-.5,-.2)&&grade(-.5,-.2)<grade(-.5,-.1),'small changes in value move the grade a little, never a cliff');
  for(const bear of [-.5,-.25,0,.25]){
   const results=[0,.01,.25,.5,1].map(base=>grade(bear,base));
   assert(results.every((score,index)=>index===0||score>=results[index-1]),'more base upside cannot lower the grade');

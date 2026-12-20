@@ -43,6 +43,8 @@ export type OpportunityEvaluation = {
   /** Finite for storage; show `displayScore()` from rating-status, never this. */
   score: number;
   ratingStatus?: RatingStatus;
+  /** Why a share with enough data still ranks with partial ratings. */
+  ratingLimit?: 'thin-trading';
   /** Share of obtainable, applicable model inputs observed for this listing. */
   dataCoveragePct?: number;
   evidencedWeight: number;
@@ -351,7 +353,17 @@ export function evaluateOpportunity(
     };
   });
   const dataCoveragePct = opportunityDataCoverage(graded), weights = opportunityEffectiveWeights(graded);
-  const ratingStatus: RatingStatus = instrumentExcluded || shell ? 'not-rated' : ratingStatusForCoverage(dataCoveragePct);
+  const coverageStatus: RatingStatus = instrumentExcluded || shell ? 'not-rated' : ratingStatusForCoverage(dataCoveragePct);
+  // A share that fails the dated liquidity screen keeps its score, but its
+  // price is too thinly traded to stand beside full ratings: it ranks with the
+  // partial ratings, after every share that can be traded at its quoted price.
+  // Judged by value and date, not by the redistribution rights of the quote
+  // feed: the eligibility check above never passes on unlicensed market data.
+  const dollarVolume = snapshot.medianDollarVolume20d;
+  const thinTrading = (coverageStatus === 'rated' || coverageStatus === 'partial') && finite(dollarVolume) && dollarVolume >= 0
+    && !!liquidityEvidence?.availableAt && marketWeekdayAge(liquidityEvidence.availableAt, snapshot.asOf) <= OPPORTUNITY_SPEC.marketDataFreshnessMarketDays
+    && dollarVolume < OPPORTUNITY_SPEC.medianDollarVolume20dMin;
+  const ratingStatus: RatingStatus = thinTrading ? 'partial' : coverageStatus;
   const scored = ratingStatus === 'rated' || ratingStatus === 'partial';
   // Without a rating there are no points; factor grades stay as diagnostics.
   const factors = graded.map((factor, index) => ({ ...factor, effectiveWeight: weights[index], excluded: weights[index] === 0, missingInputs: missingFactorInputs(factor.calculation?.inputs ?? []), points: scored ? opportunityFactorPoints(factor.score, weights[index]) : 0 }));
@@ -365,7 +377,7 @@ export function evaluateOpportunity(
     : !companyShare ? 'نوع الورقة غير معروف، لذلك لا توجد درجة.'
     : business.kind === 'asset-holding' ? `${Math.round((business.heldShare ?? 0) * 100)}% من أصول الشركة أصول رقمية؛ قيمتها تتبع هذا الأصل ولا يقيسها أي نموذج للشركات، لذلك لا توجد درجة.`
     : business.model === null ? `تصنيف نشاط الشركة لدى SEC غير متاح أو بلا نموذج مناسب؛ البيانات المراجعة ${dataCoveragePct}% من الممكن.${scored ? '' : ' لا توجد درجة.'}`
-    : `${RATING_MODEL_LABELS[business.model!]} · ${BUSINESS_KIND_LABELS[business.kind]} · البيانات المتاحة ${dataCoveragePct}% من الممكن.${scored ? ' الدرجة تقيس جودة الشركة وسعرها، وليست احتمال ربح.' : ' البيانات لا تكفي لإعطاء درجة.'}`;
+    : `${RATING_MODEL_LABELS[business.model!]} · ${BUSINESS_KIND_LABELS[business.kind]} · البيانات المتاحة ${dataCoveragePct}% من الممكن.${scored ? ' الدرجة تقيس جودة الشركة وسعرها، وليست احتمال ربح.' : ' البيانات لا تكفي لإعطاء درجة.'}${thinTrading ? ` التداول ضعيف: الوسيط اليومي ${Math.round(snapshot.medianDollarVolume20d! / 1000)} ألف دولار، أقل من ${OPPORTUNITY_SPEC.medianDollarVolume20dMin / 1000} ألف؛ لذلك يأتي ترتيبه بعد الأسهم ذات التداول الكافي.` : ''}`;
   const requiredFactorsPresent = OPPORTUNITY_SPEC.requiredRankedFactors.every(id => factors.find(factor => factor.id === id)?.complete);
   const sourceEligible = !hardFailure
     && !hardUnknown
@@ -425,6 +437,7 @@ export function evaluateOpportunity(
     status,
     score,
     ratingStatus,
+    ...(thinTrading ? { ratingLimit: 'thin-trading' as const } : {}),
     dataCoveragePct,
     ratingModel: companyShare ? business.model : null,
     businessKind: business.kind,

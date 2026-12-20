@@ -176,6 +176,34 @@ export const RATING_MODELS:Record<RatingModelId,readonly ComponentSpec[]>={
  ]),
 };
 
+export type CalibratedFactor='valuation'|'financialStrength'|'earningsQuality'|'competitivePosition'|'downsideRisk';
+/** Points taken off a factor grade (0–10) of a model whose curves are more
+ * generous than the operating model's. In the 2026-12-20 list (run 5bd177e7,
+ * 3,970 rated or partial shares) banks and insurers held 58 of the top 100
+ * while they were 14% of rated shares: the median bank graded 2.4 higher on
+ * valuation and 2.0 higher on downside risk than the median operating company.
+ * - Each family is matched to the operating model at its 65th percentile of the
+ *   factor grade before risk caps, the upper middle where the ranking is
+ *   decided. Matching medians left 1 bank in the top 100 (families differ in
+ *   spread); matching the 80th percentile left 18. At the 65th, each family's
+ *   share of the top 250 is near its share of rated shares.
+ * - Only the factors whose parts differ between models are calibrated;
+ *   management and timing use the same inputs for every company.
+ * - A family is only ever lowered: one below the reference may be weaker in
+ *   fact (the financial model holds many loss-making firms), and raising it
+ *   would lift weak companies. Loss-making companies are not calibrated.
+ * - Values are rounded to 0.1 and change only with a new rubric version. */
+export const MODEL_CALIBRATION:Readonly<Record<RatingModelId,Readonly<Record<CalibratedFactor,number>>>>={
+ operating:{valuation:0,financialStrength:0,earningsQuality:0,competitivePosition:0,downsideRisk:0},
+ 'loss-making':{valuation:0,financialStrength:0,earningsQuality:0,competitivePosition:0,downsideRisk:0},
+ bank:{valuation:-1.1,financialStrength:-1.1,earningsQuality:-0.8,competitivePosition:-0.7,downsideRisk:-1.5},
+ insurer:{valuation:-0.7,financialStrength:-0.8,earningsQuality:-1.2,competitivePosition:-0.8,downsideRisk:-1.7},
+ reit:{valuation:-0.3,financialStrength:-0.2,earningsQuality:-0.1,competitivePosition:0,downsideRisk:-0.2},
+ utility:{valuation:0,financialStrength:0,earningsQuality:-0.4,competitivePosition:-0.2,downsideRisk:-1},
+ financial:{valuation:0,financialStrength:-1.9,earningsQuality:0,competitivePosition:0,downsideRisk:-0.1},
+};
+export const MODEL_CALIBRATION_REFERENCE='run 5bd177e7 · 2026-12-20 · 65th percentile of factor grades before risk caps, against the operating model';
+
 /** Ratios collected from every company of a family for the industry percentile. */
 export function peerMetricsForFamily(family:PeerFamily):Array<{metric:MetricId;higherIsBetter:boolean}>{
  const models=family==='operating'?[...RATING_MODELS.operating,...RATING_MODELS['loss-making']]:RATING_MODELS[family];

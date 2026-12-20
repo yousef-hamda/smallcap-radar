@@ -1,11 +1,11 @@
-import {CURVES,RATING_MODELS} from './sector-models';
+import {CURVES,MODEL_CALIBRATION,RATING_MODELS} from './sector-models';
 import {INDUSTRY_GRADES_VERSION,MINIMUM_INDUSTRY_ISSUERS,PEER_SHRINK_ISSUERS} from './industry-grades';
 import {opportunityFactorPoints,opportunityPointsTotal,ratingStatusForCoverage} from './rating-status';
 
 /** Single shared contract for the unified opportunity category. */
 export const OPPORTUNITY_SPEC = {
   id: 'UNIFIED_OPPORTUNITY',
-  version: '2.2.0-sector-models',
+  version: '2.3.0-fair-calibration',
   defaultHorizonMonths: 6,
   inventoryPolicy:'complete-official-files-plus-unconfirmed-tracked-listings',
   supportedExchanges:['Nasdaq','NYSE','NYSE American','NYSE Arca','Cboe BZX','IEX','Texas Stock Exchange'],
@@ -95,8 +95,11 @@ export const NOT_RATED_SECURITY_TYPES:ReadonlySet<string>=new Set(['warrant','ri
  * deploy re-evaluates every saved rating instead of keeping stale ones.
  * 3: SIC 6794 rated as operating; point-in-time peer distributions; conflicted
  * ratios out of peer groups; no free cash flow without capex.
- * 4: one evaluation cutoff per run. */
-export const RUBRIC_CODE_VERSION = 4;
+ * 4: one evaluation cutoff per run.
+ * 5: continuous intrinsic-value grade on market-base assumptions (v4); market
+ * risk caps downside risk; thin trading ranks with partial ratings; family
+ * calibration (MODEL_CALIBRATION). */
+export const RUBRIC_CODE_VERSION = 5;
 
 let specHash='';
 /** Identity of the whole rubric: weights, model tables, grading curves, the
@@ -104,7 +107,7 @@ let specHash='';
 export function opportunitySpecHash() {
   if (specHash) return specHash;
   let hash = 2166136261;
-  for (const character of JSON.stringify([OPPORTUNITY_SPEC, RATING_MODELS, CURVES, RUBRIC_CODE_VERSION, INDUSTRY_GRADES_VERSION, MINIMUM_INDUSTRY_ISSUERS, PEER_SHRINK_ISSUERS])) {
+  for (const character of JSON.stringify([OPPORTUNITY_SPEC, RATING_MODELS, CURVES, MODEL_CALIBRATION, RUBRIC_CODE_VERSION, INDUSTRY_GRADES_VERSION, MINIMUM_INDUSTRY_ISSUERS, PEER_SHRINK_ISSUERS])) {
     hash ^= character.charCodeAt(0);
     hash = Math.imul(hash, 16777619);
   }
@@ -137,13 +140,18 @@ export { opportunityFactorPoints, opportunityPointsTotal } from './rating-status
 
 /** Recompute a saved rating from its own factors. Screens use this instead of
  * trusting a stored total; it needs no snapshot and no rubric tables. */
-export function ratingArithmeticValid(value: { score: number; ratingStatus?: string; dataCoveragePct?: number; factors: ReadonlyArray<WeightedFactor & { id: string; score: number; points: number; effectiveWeight?: number }> }): boolean {
+export function ratingArithmeticValid(value: { score: number; ratingStatus?: string; ratingLimit?: string; dataCoveragePct?: number; factors: ReadonlyArray<WeightedFactor & { id: string; score: number; points: number; effectiveWeight?: number }> }): boolean {
   const whole = (item: unknown, limit: number): item is number => typeof item === 'number' && Number.isFinite(item) && item >= 0 && item <= limit && Math.abs(item * 100 - Math.round(item * 100)) < 1e-6;
   if (!Array.isArray(value.factors) || value.factors.length !== OPPORTUNITY_SPEC.factors.length || !whole(value.score, 100) || !whole(value.dataCoveragePct, 100)) return false;
   if (!value.factors.every((factor, index) => factor.id === OPPORTUNITY_SPEC.factors[index].id && factor.weight === OPPORTUNITY_SPEC.factors[index].weight && typeof factor.counted === 'boolean'
     && whole(factor.score, 10) && whole(factor.points, 100) && whole(factor.modelInputCoveragePct, 100) && whole(factor.effectiveWeight, 100))) return false;
   const scored = value.ratingStatus === 'rated' || value.ratingStatus === 'partial', weights = opportunityEffectiveWeights(value.factors);
-  return (value.ratingStatus === 'not-rated' || value.ratingStatus === ratingStatusForCoverage(value.dataCoveragePct!))
+  const coverageStatus = ratingStatusForCoverage(value.dataCoveragePct!);
+  // Thin trading moves a share with enough data down to partial, never up and
+  // never out of the score.
+  const statusValid = value.ratingLimit === undefined ? value.ratingStatus === 'not-rated' || value.ratingStatus === coverageStatus
+    : value.ratingLimit === 'thin-trading' && value.ratingStatus === 'partial' && coverageStatus !== 'insufficient';
+  return statusValid
     && Math.abs(value.dataCoveragePct! - opportunityDataCoverage(value.factors)) < 1e-9
     && value.factors.every((factor, index) => factor.effectiveWeight === weights[index] && factor.points === (scored ? opportunityFactorPoints(factor.score, weights[index]) : 0))
     && value.score === (scored ? opportunityPointsTotal(value.factors) : 0);
