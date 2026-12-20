@@ -1,0 +1,25 @@
+# Review of the first new-method lists (2026-12-21)
+
+Read-only study of production after release 2 (rating spec `2.2.0-sector-models`, rubric hash `898e082`).
+
+## The system worked end to end
+| Run | What happened |
+|---|---|
+| `ac9cd5f8` early list (Dec 19) | Refused by the floor as designed: `rated 13.6% (509 of 3744)`; it reused older rows without sector facts. The previous list stayed. |
+| `ac9cd5f8` full scan (Dec 19 13:46 → 16:40 UTC, 2 h 54 m) | Published: 2,742 rated, 1,223 partial, 1,920 insufficient, 1,764 not rated. |
+| `5bd177e7` early list (Dec 20) | Published 10 minutes in (2,540 rated, 1,377 partial): it reused the facts of `ac9cd5f8`. |
+| `5bd177e7` full scan (Dec 20 16:40 → 19:22 UTC, 2 h 42 m) | Published and served: 2,754 rated, 1,216 partial. Prices are the Friday Dec 18 close. |
+
+Scores of the 3,970 rated or partial rows: min 2.8, p10 27.3, median 49.1, p90 66.5, p99 77.9, max 88.1 (the old list had median about 2 and max 42).
+
+## Fairness problems found
+1. **Financial models score high.** Median score by model: bank 61.9, insurer 59.1, operating 50.2, utility 50.5, REIT 50.9, financial 49.0, loss-making 41.6. Banks and insurers hold 58 of the top 100 (bank 39, insurer 19) though they are 10% of rated rows. Peer grades are within a family, so each family should centre near the same level; the absolute curves of the bank and insurer models are too generous.
+2. **Collapsing nano-caps rank high.** PAVS (#23, cap $2.3M, 12-month return −99.9%), BLIN (#19, $7M), JDZG (#53, $0.65M, −99.98%), MTEX (#38, $5M), CLPS (#60, $2k/day traded) score 73–78. PAVS and JDZG get downside risk 10/10 and valuation above 8.8/10. Across all rated rows, stocks under $50M cap or under $100k/day median 39.9 against 51.5 for the rest, so the problem is in the tail, not the average: 12 of the top 100.
+3. **Crypto-treasury companies are rated as financial firms.** PURR (Hyperliquid Strategies, #6, 81.3) and HSDT (#50, 73.8) are SIC 6199 and pass as `financial`; the asset-holding rule (digital assets ≥ 50% of assets) did not fire because their filings do not tag the holdings it reads.
+4. **Implausible 12-month returns.** 166 rated rows have a 12-month return ≤ −95% or ≥ +300% (AGL +483%, AMTD +899%, AXG −100%, ARAI −99%), all from the split-adjusted Yahoo chart. Most look like reverse splits that were not adjusted. They feed the timing and downside factors.
+
+## Proposed fixes (need a rubric change and one new scan)
+1. Calibrate each family to a common centre: grade the final family score as a percentile within the family (shrunk by peer count) before mixing families, or rescale the bank and insurer curves so their median matches the operating model's.
+2. Downside risk: a 12-month loss beyond −90%, a price under $1 or a market cap under $10M cannot score full marks; trading under $100k a day caps the score as partial, never top-tier.
+3. Treat an implausible 12-month return (beyond −95% / +300%) as unverified: re-check against the split events, else leave the factor out (coverage falls) rather than scoring it.
+4. Asset-holding: also mark issuers whose SEC filings or name state a digital-asset treasury strategy, and SIC 6199 companies whose assets are mostly one traded asset.
