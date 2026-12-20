@@ -23,3 +23,22 @@ Scores of the 3,970 rated or partial rows: min 2.8, p10 27.3, median 49.1, p90 6
 2. Downside risk: a 12-month loss beyond −90%, a price under $1 or a market cap under $10M cannot score full marks; trading under $100k a day caps the score as partial, never top-tier.
 3. Treat an implausible 12-month return (beyond −95% / +300%) as unverified: re-check against the split events, else leave the factor out (coverage falls) rather than scoring it.
 4. Asset-holding: also mark issuers whose SEC filings or name state a digital-asset treasury strategy, and SIC 6199 companies whose assets are mostly one traded asset.
+
+## Fixes applied (release 2.4, rating spec 2.3.0)
+
+Each fix was tested on a local replay of the live list (`5bd177e7`, 7,649 rows); unchanged code reproduced production exactly (0 differences).
+
+| | Before (Dec 20 list) | After (replay) |
+|---|---|---|
+| Banks in the top 100 (11.5% of rated) | 39 | 10 |
+| Insurers in the top 100 (4.0%) | 19 | 10 |
+| Operating companies in the top 100 (39%) | 6 | 30 |
+| Shares under $50M or under $100k/day in the top 100 | 12 | 1 |
+| Operating companies with intrinsic-value grade 0 | 968 of 973 | only those with current losses (581) or no DCF |
+
+1. **Intrinsic value** (the main cause of the skew): the base case used a 14% return and 12× earnings, so the median profitable company was valued at 29% of its price and graded 0. Now 10% and 15× (long-run market levels) and a continuous grade of value ÷ price.
+2. **Family calibration:** factor grades of bank, insurer, REIT, utility and financial models are lowered to match the operating model at the 65th percentile (the upper middle where the ranking is decided). Matching medians left 1 bank in the top 100; the 80th percentile left 18. Families are never raised; management and timing are not calibrated.
+3. **Market risk:** a 12-month loss beyond −50%, a market value under $100M or a price under $1 caps downside risk (PAVS: 10/10 → 0).
+4. **Thin trading:** under $150k median daily dollar volume, a share keeps its score but ranks with partial ratings, labelled تداول ضعيف.
+5. **Crypto treasuries:** the SEC bulk copy is rebuilt whenever its concept filter changes; PURR, MSTR and the others are then asset holders without a score.
+6. **12-month returns** were checked: JDZG's split-adjusted 52-week high of $20,300 against a $1.08 price shows the history is adjusted; the extreme returns are real reverse-split collapses, now handled by the market-risk cap rather than discarded.

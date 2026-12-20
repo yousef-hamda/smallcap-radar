@@ -1,10 +1,18 @@
 # Handoff — Small-Cap Radar
 
-## December 19 new rating release (current)
+## December 21 fair rating release (current)
+
+- Live: deployment `00cbf61a`, commit `9e736ba` (rating spec `2.3.0-fair-calibration`), after data fix `26e89d5` (deployment `9b4d2acf`). Details: `docs/OPERATIONS_MEMORY.md` (releases 2.4a and 2.4) and `docs/RATING_REVIEW_2026_12_21.md`.
+- Rating rule approved by the owner on 2026-12-18 still holds: coverage below 60% shows no number, 60–80% is partial and ranks after rated, 80% and above is rated; catalysts count only with a source-reviewed material event. Added on 2026-12-21: a share under the $150k median daily dollar-volume minimum keeps its score but ranks with partial ratings (shown as تداول ضعيف).
+- Fixes: continuous intrinsic-value grade on market-base assumptions; market risk (12-month collapse, size under $100M, price under $1) caps downside risk; bank, insurer, REIT, utility and financial factor grades lowered to the operating model at the 65th percentile (never raised); SEC bulk copy rebuilt when its concept filter changes, so crypto treasuries are recognised as asset holders.
+- Replay of the Dec 20 list before release: tiny or illiquid shares in the top 100 12 → 0–1; banks in the top 100 39 → 10; each family's share of the top 250 near its share of rated shares.
+- The Dec 20 list stays on show (marked previous method) until scan `c245167c` (started 2026-12-20 ~23:40 UTC) passes the release guards. Next: check the published list (family shares, PURR/MSTR without a score, no collapsing nano-caps at the top), then watch the scoreboard.
+
+## December 19 new rating release (superseded)
 
 - Live: deployment `a1207599`, commit `5a8e8ba` (rating spec `2.2.0-sector-models`). Earlier releases on Dec 18–19: fresh early lists, compact cards, results scoreboard, close final at 21:00 UTC. Details, backups and guards: `docs/OPERATIONS_MEMORY.md`, section “December 18–19 releases”.
 - Rating rule approved by the owner on 2026-12-18: coverage below 60% shows no number (insufficient), 60–80% is partial and ranks after rated, 80% and above is rated; missing components leave the denominator; catalysts count only with a source-reviewed material event.
-- The old list stays on show (marked previous method) until scan `ac9cd5f8` (started 2026-12-19 13:47 UTC) passes the release guards. Next: check whether it published or was refused and why, hand-review the top 50, deploy `6df5191` when no scan runs, and watch the scoreboard over time.
+- The old list stays on show (marked previous method) until scan `ac9cd5f8` (started 2026-12-19 13:47 UTC) passes the release guards. Result: its early list was refused by the floor as designed; the full scans of Dec 19 and Dec 20 published (see `docs/RATING_REVIEW_2026_12_21.md`).
 
 ## Current verified state — 2026-10-24
 
