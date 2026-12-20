@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import {deflateRawSync,crc32,gunzipSync} from 'node:zlib';
-import {allowedConcept,compactCompanyFacts,compactSubmissions} from '../../scripts/sec-bulk-allowlist.mjs';
+import {SEC_BULK_FILTER_VERSION,allowedConcept,compactCompanyFacts,compactSubmissions} from '../../scripts/sec-bulk-allowlist.mjs';
 import {ArchiveChangedError,inspectArchive,listEntries,RangeReader,readEntries} from '../../scripts/sec-bulk-zip.mjs';
 import {syncDataset} from '../../scripts/sec-bulk-sync.mjs';
 import {listenSecBulk} from '../../scripts/sec-bulk-server.mjs';
@@ -103,6 +103,13 @@ test('sync keeps only universe issuers and allowed concepts, skips damage, and p
   state.replaced=false;assert.equal((await syncDataset('companyfacts',{...options,free:()=>0})).skipped,'low-space');
   assert.deepEqual(fs.readdirSync(path.join(root,'companyfacts')),[manifest.generation],'an unfinished copy is removed when space is low');
   const second=await syncDataset('companyfacts',options);assert.equal(second.files,2);assert.deepEqual(fs.readdirSync(path.join(root,'companyfacts')),[second.generation]);
+  assert.equal(second.filter,SEC_BULK_FILTER_VERSION);assert.ok(second.generation.endsWith(`-${SEC_BULK_FILTER_VERSION}`));
+  // Same SEC archive, wider filter: the copy made under the old filter lacks
+  // concepts the parsers now read, so it is rebuilt, never reused file by file.
+  const rebuilt=await syncDataset('companyfacts',{...options,filter:'wider-filter'});
+  assert.equal(rebuilt.skipped,undefined);assert.equal(rebuilt.files,2);assert.notEqual(rebuilt.generation,second.generation);
+  assert.deepEqual(fs.readdirSync(path.join(root,'companyfacts')),[rebuilt.generation],'the old copy goes once the new one is published');
+  assert.equal((await syncDataset('companyfacts',{...options,filter:'wider-filter'})).skipped,'current');
  }finally{site.close();fs.rmSync(root,{recursive:true,force:true});}
 });
 

@@ -583,11 +583,14 @@ const INSTANT_TAGS = {
   longTermDebt: ['LongTermDebtNoncurrent', 'LongTermDebtAndCapitalLeaseObligations', 'LongTermDebt', 'BorrowingsNoncurrent', 'LongtermBorrowings'],
   cash: CASH_TAGS,
   /** Digital assets at fair value (ASU 2023-08); identifies asset-holding companies. */
-  digitalAssets: ['CryptoAssetFairValue', 'CryptoAssetFairValueNoncurrent'],
+  // Parts are read below (DIGITAL_ASSET_PARTS) only when the total is absent.
+  digitalAssets: ['CryptoAssetFairValue'],
   shortTermInvestments: ['ShortTermInvestments', 'MarketableSecuritiesCurrent', 'AvailableForSaleSecuritiesDebtSecuritiesCurrent', 'DebtSecuritiesAvailableForSaleCurrent', 'HeldToMaturitySecuritiesCurrent'],
   deposits: ['Deposits', 'DepositsFromCustomers'],
   loans: ['FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss', 'LoansAndLeasesReceivableNetReportedAmount', 'FinancingReceivableAfterAllowanceForCreditLoss', 'LoansAndLeasesReceivableNetOfDeferredIncome', 'FinancingReceivableExcludingAccruedInterestBeforeAllowanceForCreditLoss', 'NotesReceivableNet', 'LoansAndAdvancesToCustomers'],
 } as const satisfies Record<string, readonly string[]>;
+/** Both parts of a split first; one part alone is the lower bound of the holding. */
+const DIGITAL_ASSET_PARTS = [['CryptoAssetFairValueCurrent', 'CryptoAssetFairValueNoncurrent'], ['CryptoAssetFairValueRestricted', 'CryptoAssetFairValueUnrestricted'], ['CryptoAssetFairValueNoncurrent'], ['CryptoAssetFairValueUnrestricted'], ['CryptoAssetFairValueCurrent']] as const;
 /** Contract revenue is only a small part of the revenue of a bank, insurer,
  * lessor or utility, so their reported total comes first. */
 const TOTAL_REVENUE_TAGS = ['Revenues', 'RevenuesNetOfInterestExpense', 'RegulatedAndUnregulatedOperatingRevenue', 'ElectricUtilityRevenue', 'RealEstateRevenueNet', 'Revenue', ...REVENUE_TAGS];
@@ -681,6 +684,11 @@ export function buildSecModelFacts(cik: number, payload: unknown, asOf: string, 
     const capex = [...new Set(CAPEX_TAGS)].map(tag => windowFlow(tag, end, annualOnly)).filter((cell): cell is Cell => !!cell);
     if (capex.length) set('capex', capex.reduce((largest, cell) => Math.abs(cell.value) > Math.abs(largest.value) ? cell : largest));
     for (const [id, tags] of Object.entries(INSTANT_TAGS)) set(id as ModelFactId, first(tags, tag => instant(tag, end)));
+    // Holdings reported only in two parts of one filing date are added up.
+    if (!cells.digitalAssets) for (const parts of DIGITAL_ASSET_PARTS) {
+      const found = parts.map(tag => instant(tag, end));
+      if (found.every(Boolean)) { cells.digitalAssets = { value: found.reduce((sum, cell) => sum + cell!.value, 0), tag: parts.join('+'), filed: found.map(cell => cell!.filed).sort().at(-1)! }; break; }
+    }
     return cells;
   };
   const ends = [...new Set(FLOW_TAGS.netIncome.flatMap(tag => raw(tag, unit).filter(row => span(row) >= 55).map(row => row.end)))].filter(end => raw('Assets', unit).some(row => !row.start && row.end === end)).sort();

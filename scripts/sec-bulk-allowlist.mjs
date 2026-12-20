@@ -1,3 +1,4 @@
+import {createHash} from 'node:crypto';
 /** What the nightly SEC bulk copy keeps. The worker reads nothing else, so any
  * concept added to the parsers in lib/ must also match here; a test derives the
  * list from those parsers and fails when one is missing. */
@@ -35,6 +36,10 @@ export const SEC_CONCEPT_ALLOWLIST={
 const NAMESPACES=['us-gaap','ifrs-full','dei'];
 const RECENT_COLUMNS=['accessionNumber','filingDate','reportDate','acceptanceDateTime','form','items','primaryDocument','primaryDocDescription'];
 const ISSUER_FIELDS=['cik','entityType','sic','sicDescription','name','tickers','exchanges','category','fiscalYearEnd','stateOfIncorporation'];
+/** Changes whenever what a copy keeps changes. A copy made under another filter
+ * is missing concepts the parsers now read, so the sync rebuilds it even when
+ * SEC has not published a new archive. */
+export const SEC_BULK_FILTER_VERSION=createHash('sha256').update(JSON.stringify({exact:[...SEC_CONCEPT_ALLOWLIST.exact].sort(),patterns:SEC_CONCEPT_ALLOWLIST.patterns.map(String),NAMESPACES,RECENT_COLUMNS,ISSUER_FIELDS})).digest('hex').slice(0,12);
 export const allowedConcept=concept=>SEC_CONCEPT_ALLOWLIST.exact.has(concept)||SEC_CONCEPT_ALLOWLIST.patterns.some(pattern=>pattern.test(concept));
 
 /** Keep the SEC shape with fewer concepts. Returns null when the file belongs to

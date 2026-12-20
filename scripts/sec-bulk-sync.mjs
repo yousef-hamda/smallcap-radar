@@ -3,7 +3,7 @@ import path from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {gunzipSync,gzipSync} from 'node:zlib';
 import {pathToFileURL} from 'node:url';
-import {compactCompanyFacts,compactSubmissions} from './sec-bulk-allowlist.mjs';
+import {SEC_BULK_FILTER_VERSION,compactCompanyFacts,compactSubmissions} from './sec-bulk-allowlist.mjs';
 import {inspectArchive,listEntries,RangeReader,readEntries} from './sec-bulk-zip.mjs';
 import {SEC_BULK_DATASETS,entryFile,readManifest,secBulkRoot,writeFileAtomic} from './sec-bulk-store.mjs';
 
@@ -31,13 +31,14 @@ export function universeCiks(mountPath){
 
 /** Download one dataset when SEC published a new version. A restarted process
  * continues in the same generation directory and skips files already written. */
-export async function syncDataset(dataset,{root,ciks,url=SEC_BULK_DATASETS[dataset],userAgent,fetchImpl=fetch,reader:readerOptions={},minFreeBytes=MIN_FREE_BYTES,maxBytes=MAX_DATASET_BYTES,maxGap,free=freeBytes,now=()=>new Date()}){
+export async function syncDataset(dataset,{root,ciks,url=SEC_BULK_DATASETS[dataset],userAgent,fetchImpl=fetch,reader:readerOptions={},minFreeBytes=MIN_FREE_BYTES,maxBytes=MAX_DATASET_BYTES,maxGap,free=freeBytes,now=()=>new Date(),filter=SEC_BULK_FILTER_VERSION}){
  fs.mkdirSync(root,{recursive:true});
  const headers={'User-Agent':userAgent},archive=await inspectArchive(url,{fetchImpl,headers}),current=readManifest(root,dataset);
- if(current?.lastModified===archive.lastModified&&current.size===archive.size&&fs.existsSync(path.join(root,dataset,current.generation)))return {dataset,skipped:'current',lastModified:archive.lastModified};
+ if(current?.lastModified===archive.lastModified&&current.size===archive.size&&current.filter===filter&&fs.existsSync(path.join(root,dataset,current.generation)))return {dataset,skipped:'current',lastModified:archive.lastModified};
  // Never go back to an older copy.
  if(current&&Date.parse(archive.lastModified)<Date.parse(current.lastModified))return {dataset,skipped:'older',lastModified:archive.lastModified};
- const generation=`${archive.lastModified.replace(/\D/g,'').slice(0,14)}-${archive.size}`,directory=path.join(root,dataset,generation);
+ // The filter is part of the name: files kept under another filter are never reused.
+ const generation=`${archive.lastModified.replace(/\D/g,'').slice(0,14)}-${archive.size}-${filter}`,directory=path.join(root,dataset,generation);
  for(const name of fs.existsSync(path.join(root,dataset))?fs.readdirSync(path.join(root,dataset)):[])if(name!==generation&&name!==current?.generation)fs.rmSync(path.join(root,dataset,name),{recursive:true,force:true});
  if(free(root)<minFreeBytes){
   // Give back an unfinished copy; the published one stays until it is too old to use.
@@ -62,7 +63,7 @@ export async function syncDataset(dataset,{root,ciks,url=SEC_BULK_DATASETS[datas
  }
  // Damage in more than a few files means the download itself is bad.
  if(invalid>Math.max(5,listed.entries.length*.01)||!(written+done.size))throw Error(`SEC bulk ${dataset} has ${invalid} damaged entries`);
- const manifest={dataset,generation,size:archive.size,lastModified:archive.lastModified,retrievedAt:now().toISOString(),files:written+done.size,bytes,invalid,unusable};
+ const manifest={dataset,generation,filter,size:archive.size,lastModified:archive.lastModified,retrievedAt:now().toISOString(),files:written+done.size,bytes,invalid,unusable};
  writeFileAtomic(path.join(root,`${dataset}.json`),JSON.stringify(manifest));
  for(const name of fs.readdirSync(path.join(root,dataset)))if(name!==generation)fs.rmSync(path.join(root,dataset,name),{recursive:true,force:true});
  return {...manifest,downloaded:reader.downloaded,requests:reader.requests};
