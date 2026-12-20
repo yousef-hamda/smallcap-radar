@@ -41,3 +41,16 @@ test('a symbol unknown to Yahoo with an empty Nasdaq answer is not retried',asyn
  try{await assert.rejects(historicalMarketData('NO-SUCH-LISTING','2035-01-02T00:00:00Z',3),error=>error instanceof HistoricalSessionsUnavailableError);}
  finally{globalThis.fetch=original;}
 });
+
+test('a failed Nasdaq description pauses later description requests instead of adding a wait to every profile',async()=>{
+ const {observedNasdaqCompanyDescription,resetNasdaqProfilePause}=await import('../../.test-build/providers.mjs');
+ const original=globalThis.fetch;let calls=0;
+ globalThis.fetch=async url=>{calls++;if(String(url).includes('/AAA/'))throw new Error('The operation was aborted due to timeout');return new Response(JSON.stringify({data:{CompanyDescription:{value:'Synthetic Company designs and sells industrial pumps worldwide.'}}}),{status:200,headers:{'content-type':'application/json'}});};
+ try{
+  resetNasdaqProfilePause();
+  assert.equal(await observedNasdaqCompanyDescription('AAA'),null);assert.equal(calls,1);
+  assert.equal(await observedNasdaqCompanyDescription('BBB'),null,'paused: no request, no wait');assert.equal(calls,1);
+  resetNasdaqProfilePause();
+  const found=await observedNasdaqCompanyDescription('BBB');assert.equal(calls,2);assert.equal(found?.description,'Synthetic Company designs and sells industrial pumps worldwide.');
+ }finally{globalThis.fetch=original;resetNasdaqProfilePause();}
+});

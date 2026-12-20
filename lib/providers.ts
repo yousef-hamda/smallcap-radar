@@ -345,13 +345,24 @@ async function yahooCompanyProfile(symbol: string) {
 
 /** Profile-only narrative enrichment. It never changes the dated rating
  * snapshot or creates numeric scoring evidence. */
+/** After a failed request, profiles skip the description for this long. From
+ * the production Worker every request timed out (Node in the same container
+ * gets an answer in under 0.3 s), and each wait added 5 s to every profile. */
+export const NASDAQ_PROFILE_PAUSE_MS=30*60_000;
+let nasdaqProfilePausedUntil=0;
+export function resetNasdaqProfilePause(){nasdaqProfilePausedUntil=0;}
 export async function observedNasdaqCompanyDescription(symbol:string,now=new Date().toISOString()):Promise<{description:string;source:Provenance}|null> {
   const url=`https://api.nasdaq.com/api/company/${encodeURIComponent(symbol)}/company-profile`;
+  if(Date.now()<nasdaqProfilePausedUntil)return null;
   try {
-    const description=nasdaqCompanyDescription(await fetchJson(url,5_000,6*60*60_000,1));
+    const description=nasdaqCompanyDescription(await fetchJson(url,3_000,6*60*60_000,1));
     if(!description)return null;
     return {description,source:{source:'Nasdaq company profile',url,periodEnd:now.slice(0,10),availableAt:now,retrievedAt:now,confidence:'medium',rightsStatus:'unknown',tag:'CompanyDescription.value'}};
-  }catch(error){recordProviderIssue(`Nasdaq company profile ${symbol}: ${error instanceof Error?error.message:'provider request failed'}`);return null;}
+  }catch(error){
+    nasdaqProfilePausedUntil=Date.now()+NASDAQ_PROFILE_PAUSE_MS;
+    recordProviderIssue(`Nasdaq company profile ${symbol}: ${error instanceof Error?error.message:'provider request failed'}; paused ${NASDAQ_PROFILE_PAUSE_MS/60_000} min`);
+    return null;
+  }
 }
 
 async function enrichWithYahooProfile(snapshot: Snapshot, symbol: string, now: string, profilePromise?:ReturnType<typeof yahooCompanyProfile>) {
