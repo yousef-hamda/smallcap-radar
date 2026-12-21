@@ -56,3 +56,7 @@ Each fix was tested on a local replay of the live list (`5bd177e7`, 7,649 rows);
 | Utility | 3 | 3 |
 
 PURR, MSTR, BMNR and HSDT have no score (asset holders). One problem remained: JDZG ($0.65M, −99.98% in a year) ranked 79th with valuation 10/10, because a nearly erased price makes every price ratio look cheap. Rating 2.3.1 applies the market-risk cap to valuation as well (replay: tiny companies in the top 100 1 → 0, family shares unchanged). The browser check also refused thin-trading partial ratings (PAVS sheet); fixed in the same release.
+
+## Full list under 2.3.1 (scan `c9adc334`, 2026-12-21)
+
+Revision 30153, rubric `f1eb6727`, published about 18:20 UTC. Ratings: rated 2,331, partial 1,649, insufficient 1,906, not rated 1,766. Top 100 by family: operating 31, loss-making 26, financial 12, insurer 10, REIT 10, bank 8, utility 3, the same as the 2.3.0 list and the replay. No company under $20M in the top 50/100/200 (2.3.0: 0/1/1) and no share under $1 in the top 100. JDZG fell to 36.31 (valuation 0), PAVS is partial thin-trading at 38.16, and PURR, MSTR, BMNR and HSDT stay unscored asset holders. The two top-100 names down more than 50% in a year are BLDP ($404M, cash-rich, downside capped at 8) and INTU ($73B); neither is a tiny-company artifact. The top five are INVA 83.77, TIPT 79.47, CPT 78.66, KGC 76.17 and ACT 76.16.
