@@ -14,11 +14,16 @@ export function canonicalRating(snapshot:Snapshot,value:unknown):OpportunityEval
  if(!evaluation||evaluation.asOf!==snapshot.asOf||!evaluation.hash||!evaluation.evaluationHash?.startsWith(evaluation.hash+':')||!evaluation.snapshotHash||!Array.isArray(evaluation.factors))throw Error('التقييم النهائي المحفوظ غير متاح أو غير متطابق؛ حدّث النتائج.');
  if(evaluation.ratingStatus!==undefined){
   const status=evaluation.ratingStatus,coverage=evaluation.dataCoveragePct,scored=status==='rated'||status==='partial';
+  // Thin trading ranks a rated share with the partial ones (same rule as the
+  // server's ratingArithmeticValid); it never applies to insufficient data.
+  const thin=evaluation.ratingLimit==='thin-trading';
+  if(evaluation.ratingLimit!==undefined&&!(thin&&status==='partial'))throw Error('حالة التقييم المحفوظة غير صالحة؛ حدّث النتائج.');
+  const expected=(value:number)=>{const byCoverage=ratingStatusForCoverage(value);return thin&&byCoverage!=='insufficient'?'partial':byCoverage;};
   const inRange=(value:unknown,limit:number):value is number=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=limit;
   // Only a security that is not a company share may lack a coverage figure;
   // every other status must be the one its coverage gives.
   if(typeof status!=='string'||!Object.hasOwn(RATING_TIER,status)||!inRange(evaluation.score,100)
-   ||(status==='not-rated'?coverage!==undefined&&!inRange(coverage,100):!inRange(coverage,100)||ratingStatusForCoverage(coverage)!==status)
+   ||(status==='not-rated'?coverage!==undefined&&!inRange(coverage,100):!inRange(coverage,100)||expected(coverage)!==status)
    ||!scored&&evaluation.score!==0)throw Error('حالة التقييم المحفوظة غير صالحة؛ حدّث النتائج.');
   const factors=evaluation.factors;
   if(factors.some(factor=>!inRange(factor?.score,10)||!inRange(factor?.points,100)||!scored&&factor.points!==0))throw Error('قيم عوامل التقييم غير متطابقة؛ حدّث النتائج.');

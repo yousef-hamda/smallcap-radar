@@ -433,12 +433,16 @@ test('the market-risk cap also caps valuation: a nearly erased price is not evid
  assert.ok(trimmed.score<=8);
 });
 
-test('a share below the liquidity minimum keeps its score but ranks with partial ratings, judged by date not by feed rights',()=>{
+test('a share below the liquidity minimum keeps its score but ranks with partial ratings, judged by date not by feed rights',async()=>{
  const withVolume=(value,availableAt='2026-10-02T21:00:00Z')=>{const row=operating.strong();row.medianDollarVolume20d=value;row.provenance.medianDollarVolume20d={...quote,rightsStatus:'unknown',availableAt,tag:'20-session median dollar volume'};return evaluateOpportunity(row);};
  const liquid=withVolume(2e6),thin=withVolume(40e3),stale=withVolume(40e3,'2026-09-01T21:00:00Z');
  assert.equal(liquid.ratingStatus,'rated');assert.equal(liquid.ratingLimit,undefined);
  assert.equal(thin.ratingStatus,'partial');assert.equal(thin.ratingLimit,'thin-trading');
  assert.equal(thin.score,liquid.score,'thin trading moves the rank, not the score');
+ // The browser's own check accepts it (PAVS showed "invalid state" on 2026-12-21 without this rule).
+ const {canonicalRating}=await import('../../.test-build/canonical-rating.mjs');const compact={symbol:'T',name:'T',asOf:thin.asOf,provenance:{}};
+ assert.equal(canonicalRating(compact,thin),thin);
+ for(const invalid of [{...thin,ratingStatus:'rated'},{...thin,ratingLimit:'other'},{...liquid,ratingLimit:'thin-trading'}])assert.throws(()=>canonicalRating({...compact,asOf:invalid.asOf},invalid));
  assert.match(thin.ratingNote,/التداول ضعيف: الوسيط اليومي 40 ألف دولار/);
  assert.equal(isCurrentOpportunityEvaluation(thin),true);
  assert.equal(stale.ratingStatus,'rated','an old volume figure proves nothing about today');
