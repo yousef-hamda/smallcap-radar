@@ -1,7 +1,8 @@
 import vinext from "vinext";
 import { defineConfig } from "vite";
-import hostingConfig from "./.openai/hosting.json";
-import { sites } from "./build/sites-vite-plugin";
+import hostingConfig from "./.openai/hosting.json" with { type: "json" };
+import { sites } from "./build/sites-vite-plugin.ts";
+import { compressResponses } from "./build/compress-responses.ts";
 
 const SITE_CREATOR_PLACEHOLDER_DATABASE_ID =
   "00000000-0000-4000-8000-000000000000";
@@ -44,6 +45,9 @@ export default defineConfig(async () => {
   process.env.WRANGLER_WRITE_LOGS ??= "false";
   process.env.WRANGLER_LOG_PATH ??= ".wrangler/logs";
   process.env.MINIFLARE_REGISTRY_PATH ??= ".wrangler/registry";
+  // Miniflare otherwise records every request and query in an unbounded trace
+  // database under persistState, which filled the production volume.
+  process.env.X_LOCAL_OBSERVABILITY ??= "false";
 
   // Wrangler snapshots its log path while the Cloudflare plugin is imported.
   const { cloudflare } = await import("@cloudflare/vite-plugin");
@@ -63,6 +67,7 @@ export default defineConfig(async () => {
       allowedHosts,
     },
     plugins: [
+      compressResponses(),
       vinext(),
       sites(),
       cloudflare({

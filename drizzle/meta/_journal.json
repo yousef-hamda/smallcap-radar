@@ -71,6 +71,13 @@
       "when": 1791233096613,
       "tag": "0009_complete_universe_ranking",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797525130101,
+      "tag": "0010_rating_status_scoreboard",
+      "breakpoints": true
     }
   ]
 }

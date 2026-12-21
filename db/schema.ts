@@ -4,12 +4,12 @@ export const snapshots=sqliteTable('fundamental_snapshots',{id:text('id').primar
 export const favorites=sqliteTable('watchlist',{symbol:text('symbol').primaryKey(),createdAt:text('created_at').notNull()});
 export const personalFavorites=sqliteTable('personal_watchlist',{owner:text('owner').notNull(),symbol:text('symbol').notNull(),createdAt:text('created_at').notNull(),payload:text('payload').notNull()},t=>[primaryKey({columns:[t.owner,t.symbol]})]);
 export const cache=sqliteTable('raw_cache',{key:text('key').primaryKey(),source:text('source').notNull(),retrievedAt:text('retrieved_at').notNull(),payload:text('payload').notNull()});
-export const diagnostics=sqliteTable('diag',{id:text('id').primaryKey(),runId:text('run_id'),stage:text('stage').notNull(),createdAt:text('created_at').notNull(),message:text('message').notNull()});
+export const diagnostics=sqliteTable('diag',{id:text('id').primaryKey(),runId:text('run_id'),stage:text('stage').notNull(),createdAt:text('created_at').notNull(),message:text('message').notNull()},t=>[index('idx_diag_created_at').on(t.createdAt)]);
 export const experiments=sqliteTable('experiment_registry',{id:text('id').primaryKey(),hypothesis:text('hypothesis').notNull(),parameters:text('parameters').notNull(),createdAt:text('created_at').notNull(),datasetVersion:text('dataset_version').notNull(),result:text('result'),pValue:real('p_value'),adjustedP:real('adjusted_p'),status:text('status').notNull()});
 export const holdouts=sqliteTable('holdout_sets',{firmId:text('firm_id').primaryKey(),membership:text('membership').notNull(),saltHash:text('salt_hash').notNull(),consumedAt:text('consumed_at')});
 export const backtests=sqliteTable('backtest_runs',{id:text('id').primaryKey(),createdAt:text('created_at').notNull(),strategyHash:text('strategy_hash').notNull(),datasetVersion:text('dataset_version').notNull(),parameters:text('parameters').notNull(),metrics:text('metrics').notNull()});
 export const pushSubscriptions=sqliteTable('push_subscriptions',{endpoint:text('endpoint').primaryKey(),owner:text('owner').notNull().default(''),subscription:text('subscription').notNull(),createdAt:text('created_at').notNull(),lastSuccessAt:text('last_success_at'),failureCount:integer('failure_count').notNull().default(0)});
-export const bulkFundamentals=sqliteTable('bulk_fundamentals',{runId:text('run_id').notNull(),cik:integer('cik').notNull(),payload:text('payload').notNull()});
+export const bulkFundamentals=sqliteTable('bulk_fundamentals',{runId:text('run_id').notNull(),cik:integer('cik').notNull(),payload:text('payload').notNull()},t=>[primaryKey({columns:[t.runId,t.cik]})]);
 export const portfolioTransactions=sqliteTable('portfolio_transactions',{
  id:text('id').primaryKey(),
  owner:text('owner').notNull(),
@@ -44,10 +44,26 @@ export const recoveryBundles=sqliteTable('recovery_bundles',{
 export const opportunityRankings=sqliteTable('opportunity_rankings',{
  runId:text('run_id').notNull(),symbol:text('symbol').notNull(),score:real('score').notNull(),
  evaluationHash:text('evaluation_hash').notNull(),rankPosition:integer('rank_position').notNull(),rubricHash:text('rubric_hash').notNull(),
-},t=>[primaryKey({columns:[t.runId,t.symbol]}),index('opportunity_rank_position_idx').on(t.runId,t.rankPosition)]);
+ ratingTier:integer('rating_tier').notNull().default(0),dataCoverage:real('data_coverage'),card:text('card'),
+},t=>[primaryKey({columns:[t.runId,t.symbol]}),index('opportunity_rank_position_idx').on(t.runId,t.rankPosition),index('opportunity_rank_tier_idx').on(t.runId,t.ratingTier,t.rankPosition)]);
 export const opportunityRatingVersions=sqliteTable('opportunity_rating_versions',{
  runId:text('run_id').primaryKey(),revision:integer('revision').notNull().default(0),
 });
 export const opportunityRankVersions=sqliteTable('opportunity_rank_versions',{
  runId:text('run_id').primaryKey(),revision:integer('revision').notNull(),rubricHash:text('rubric_hash').notNull(),
 });
+// Results scoreboard. ensureSchema creates the same tables WITHOUT ROWID, plus
+// triggers that refuse any change to a saved rating or result.
+export const scoreboardLists=sqliteTable('scoreboard_lists',{
+ id:integer('id').primaryKey(),marketDate:text('market_date').notNull().unique(),publishedAt:text('published_at').notNull(),runId:text('run_id').notNull(),revision:integer('revision').notNull(),rubricHash:text('rubric_hash').notNull(),
+ total:integer('total').notNull(),rated:integer('rated').notNull(),partial:integer('partial').notNull(),insufficient:integer('insufficient').notNull(),notRated:integer('not_rated').notNull(),entryDate:text('entry_date'),
+});
+export const scoreboardRows=sqliteTable('scoreboard_rows',{
+ listId:integer('list_id').notNull(),rank:integer('rank').notNull(),symbol:text('symbol').notNull(),tier:integer('tier').notNull(),scoreX100:integer('score_x100'),coverageX10:integer('coverage_x10'),close:real('close'),closeDay:integer('close_day'),
+},t=>[primaryKey({columns:[t.listId,t.rank]})]);
+export const scoreboardHorizons=sqliteTable('scoreboard_horizons',{
+ listId:integer('list_id').notNull(),horizon:integer('horizon').notNull(),targetDate:text('target_date').notNull(),spyBp:integer('spy_bp').notNull(),cursorRank:integer('cursor_rank').notNull().default(0),retryAfter:integer('retry_after').notNull().default(0),summary:text('summary'),
+},t=>[primaryKey({columns:[t.listId,t.horizon]})]);
+export const scoreboardOutcomes=sqliteTable('scoreboard_outcomes',{
+ listId:integer('list_id').notNull(),horizon:integer('horizon').notNull(),rank:integer('rank').notNull(),returnBp:integer('return_bp'),reason:integer('reason').notNull().default(0),
+},t=>[primaryKey({columns:[t.listId,t.horizon,t.rank]})]);

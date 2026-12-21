@@ -1,0 +1,77 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {createHash} from 'node:crypto';
+import {gunzipSync} from 'node:zlib';
+
+const [input] = process.argv.slice(2);
+if (!input) throw new Error('Usage: node research/audit-openfigi-crosswalk.mjs OPENFIGI.jsonl.gz');
+const absolute = path.resolve(input);
+const manifestPath = `${absolute}.manifest.json`;
+assert.ok(fs.existsSync(manifestPath), 'OpenFIGI manifest is missing.');
+const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+const digest = (value) => createHash('sha256').update(value).digest('hex');
+const figi = /^[A-Z]{2}G[A-Z0-9]{8}\d$/;
+const outputBytes = fs.readFileSync(absolute);
+assert.equal(digest(outputBytes), manifest.output.sha256, 'OpenFIGI output hash mismatch.');
+assert.equal(outputBytes.length, manifest.output.bytes, 'OpenFIGI byte length mismatch.');
+const text = gunzipSync(outputBytes).toString('utf8');
+assert.equal(digest(text), manifest.output.recordsSha256, 'OpenFIGI records hash mismatch.');
+const rows = text.trimEnd().split('\n').map((line) => JSON.parse(line));
+assert.equal(rows.length, manifest.counts.commonListingRows, 'Output count does not match manifest.');
+const crosswalkPath = path.resolve(manifest.source.crosswalkPath);
+assert.ok(fs.existsSync(crosswalkPath), 'Source crosswalk is missing.');
+const crosswalkBytes = fs.readFileSync(crosswalkPath);
+assert.equal(digest(crosswalkBytes), manifest.source.crosswalkSha256, 'Input crosswalk hash mismatch.');
+const crosswalkManifest = JSON.parse(fs.readFileSync(`${crosswalkPath}.manifest.json`, 'utf8'));
+assert.equal(crosswalkManifest.generatedAt, manifest.source.crosswalkGeneratedAt, 'Input crosswalk manifest timestamp mismatch.');
+const crosswalkRows = gunzipSync(crosswalkBytes).toString('utf8').trimEnd().split('\n').map((line) => JSON.parse(line)).filter((row) => row.securityType === 'common');
+assert.equal(rows.length, crosswalkRows.length, 'Output does not cover every common listing.');
+const byKey = (row) => `${row.crosswalkSource}\u0000${row.crosswalkSourceLine}`;
+const expected = new Map(crosswalkRows.map((row) => [byKey({crosswalkSource: row.source, crosswalkSourceLine: row.sourceLine}), row]));
+assert.equal(expected.size, crosswalkRows.length, 'Input has duplicate common source row keys.');
+const seen = new Set();
+const identifiersByCik = new Map();
+const tickerIds = new Map();
+for (const row of rows) {
+  const key = byKey(row);
+  assert.ok(expected.has(key) && !seen.has(key), `Unexpected or duplicate source row: ${key}`);
+  seen.add(key);
+  const source = expected.get(key);
+  assert.equal(row.crosswalkSourceRowHash, source.sourceRowHash, `Source row hash mismatch: ${key}`);
+  assert.equal(row.symbol, source.symbol, `Ticker mismatch: ${key}`);
+  assert.equal(row.exchange, source.exchange, `Exchange mismatch: ${key}`);
+  const exactCik = source.matchStatus === 'unique' && source.matchMethod === 'exact_alias' ? source.cik : null;
+  assert.equal(row.cik, exactCik, `CIK attachment mismatch: ${key}`);
+  assert.equal(row.sourceCikStatus, exactCik ? 'unique_exact' : 'unresolved');
+  assert.ok(Array.isArray(row.candidateIds), `Candidate IDs missing: ${key}`);
+  assert.ok(['matched_exact_ticker_and_issuer_name', 'source_identity_unresolved', 'provider_error', 'no_exact_common_stock_match', 'no_provider_match', 'multiple_figi_candidates', 'issuer_name_mismatch'].includes(row.openFigiStatus), `Unknown mapping status: ${row.openFigiStatus}`);
+  for (const candidateId of row.candidateIds) assert.ok(figi.test(candidateId), `Malformed candidate FIGI: ${candidateId}`);
+  if (row.securityId !== null) {
+    assert.equal(row.openFigiStatus, 'matched_exact_ticker_and_issuer_name');
+    assert.equal(row.securityIdScope, 'share-class-figi');
+    assert.ok(figi.test(row.securityId), `Malformed accepted FIGI: ${row.securityId}`);
+    assert.ok(row.candidateIds.includes(row.securityId), 'Accepted FIGI is not in candidate list.');
+    assert.ok(exactCik, `Accepted FIGI has no exact SEC issuer: ${key}`);
+    if (!identifiersByCik.has(row.securityId)) identifiersByCik.set(row.securityId, new Set());
+    identifiersByCik.get(row.securityId).add(exactCik);
+    const tickerKey = `${row.cik}\u0000${row.symbol}`;
+    if (!tickerIds.has(tickerKey)) tickerIds.set(tickerKey, new Set());
+    tickerIds.get(tickerKey).add(row.securityId);
+  } else {
+    assert.notEqual(row.openFigiStatus, 'matched_exact_ticker_and_issuer_name', 'A matched row must have an accepted identifier.');
+    assert.equal(row.securityIdScope, null);
+    assert.equal(row.compositeFIGI, null);
+    assert.equal(row.venueFIGI, null);
+  }
+  for (const value of [row.compositeFIGI, row.venueFIGI]) if (value !== null) assert.ok(figi.test(value), `Malformed auxiliary FIGI: ${value}`);
+}
+assert.equal(seen.size, crosswalkRows.length, 'Not all common listings are present.');
+const crossCikCollisions = [...identifiersByCik.entries()].filter(([, ciks]) => ciks.size > 1).map(([id, ciks]) => ({id, ciks: [...ciks].sort()}));
+assert.equal(crossCikCollisions.length, 0, `A share-class FIGI is assigned to multiple CIKs: ${JSON.stringify(crossCikCollisions.slice(0, 10))}`);
+const inconsistentTickerIds = [...tickerIds.entries()].filter(([, ids]) => ids.size > 1).map(([ticker, ids]) => ({ticker, ids: [...ids].sort()}));
+assert.equal(inconsistentTickerIds.length, 0, `Same issuer/ticker rows disagree on share-class FIGI: ${JSON.stringify(inconsistentTickerIds.slice(0, 10))}`);
+const matched = rows.filter((row) => row.securityId !== null).length;
+assert.equal(matched, manifest.counts.exactShareClassFigiMatches, 'Match count does not match manifest.');
+assert.equal(rows.length - matched, manifest.counts.unresolvedRows, 'Unresolved count does not match manifest.');
+console.log(JSON.stringify({status: 'OPENFIGI_CROSSWALK_AUDIT_PASSED', outputSha256: digest(outputBytes), commonListingRows: rows.length, matchedShareClassFigis: matched, unresolvedRows: rows.length - matched, distinctShareClassFigis: identifiersByCik.size, crossCikCollisions: 0, inconsistentIssuerTickerAssignments: 0}, null, 2));
