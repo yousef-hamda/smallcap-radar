@@ -42,3 +42,17 @@ Each fix was tested on a local replay of the live list (`5bd177e7`, 7,649 rows);
 4. **Thin trading:** under $150k median daily dollar volume, a share keeps its score but ranks with partial ratings, labelled تداول ضعيف.
 5. **Crypto treasuries:** the SEC bulk copy is rebuilt whenever its concept filter changes; PURR, MSTR and the others are then asset holders without a score.
 6. **12-month returns** were checked: JDZG's split-adjusted 52-week high of $20,300 against a $1.08 price shows the history is adjusted; the extreme returns are real reverse-split collapses, now handled by the market-risk cap rather than discarded.
+
+## First live list under 2.3.0 (scan `c245167c`, 2026-12-21)
+
+| Top 100 | Replay | Live |
+|---|---|---|
+| Operating | 30 | 31 |
+| Loss-making | 25 | 26 |
+| Financial | 12 | 12 |
+| Insurer | 10 | 10 |
+| REIT | 10 | 10 |
+| Bank | 10 | 8 |
+| Utility | 3 | 3 |
+
+PURR, MSTR, BMNR and HSDT have no score (asset holders). One problem remained: JDZG ($0.65M, −99.98% in a year) ranked 79th with valuation 10/10, because a nearly erased price makes every price ratio look cheap. Rating 2.3.1 applies the market-risk cap to valuation as well (replay: tiny companies in the top 100 1 → 0, family shares unchanged). The browser check also refused thin-trading partial ratings (PAVS sheet); fixed in the same release.

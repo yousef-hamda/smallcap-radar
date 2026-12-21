@@ -2,11 +2,10 @@
 
 ## December 21 fair rating release (current)
 
-- Live: deployment `00cbf61a`, commit `9e736ba` (rating spec `2.3.0-fair-calibration`), after data fix `26e89d5` (deployment `9b4d2acf`). Details: `docs/OPERATIONS_MEMORY.md` (releases 2.4a and 2.4) and `docs/RATING_REVIEW_2026_12_21.md`.
+- Live: deployment `ad773287`, commit `3b0fe65` (rating spec `2.3.1-market-risk-valuation`). Earlier the same night: `9b4d2acf` (SEC filter fix), `00cbf61a` (2.3.0), `98bebe93` (profile speed). Details: `docs/OPERATIONS_MEMORY.md` (releases 2.4a–2.5) and `docs/RATING_REVIEW_2026_12_21.md`.
 - Rating rule approved by the owner on 2026-12-18 still holds: coverage below 60% shows no number, 60–80% is partial and ranks after rated, 80% and above is rated; catalysts count only with a source-reviewed material event. Added on 2026-12-21: a share under the $150k median daily dollar-volume minimum keeps its score but ranks with partial ratings (shown as تداول ضعيف).
-- Fixes: continuous intrinsic-value grade on market-base assumptions; market risk (12-month collapse, size under $100M, price under $1) caps downside risk; bank, insurer, REIT, utility and financial factor grades lowered to the operating model at the 65th percentile (never raised); SEC bulk copy rebuilt when its concept filter changes, so crypto treasuries are recognised as asset holders.
-- Replay of the Dec 20 list before release: tiny or illiquid shares in the top 100 12 → 0–1; banks in the top 100 39 → 10; each family's share of the top 250 near its share of rated shares.
-- The Dec 20 list stays on show (marked previous method) until scan `c245167c` (started 2026-12-20 ~23:40 UTC) passes the release guards. Next: check the published list (family shares, PURR/MSTR without a score, no collapsing nano-caps at the top), then watch the scoreboard.
+- Fixes: continuous intrinsic-value grade on market-base assumptions; market risk (12-month collapse, size under $100M, price under $1) caps downside risk and valuation; bank, insurer, REIT, utility and financial factor grades lowered to the operating model at the 65th percentile (never raised); SEC bulk copy rebuilt when its concept filter changes, so crypto treasuries are asset holders without a score.
+- The 2.3.0 list (scan `c245167c`, published 2026-12-21 02:31 UTC) was checked: family shares match the replay, PURR/MSTR/BMNR/HSDT unscored, one tiny company left (JDZG), fixed by 2.3.1. It stays on show (previous method) until scan `c9adc334` (started ~02:46 UTC) publishes. Next: check that list (JDZG and other collapsed nano-caps out of the top 100, family shares), then watch the scoreboard.
 
 ## December 19 new rating release (superseded)
 
