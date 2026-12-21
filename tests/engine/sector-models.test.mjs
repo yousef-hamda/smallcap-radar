@@ -300,7 +300,7 @@ test('the published spec records the constants the code applies, and they change
  const {OPPORTUNITY_SPEC}=await import('../../.test-build/opportunity-spec.mjs');
  const {ASSET_HOLDING_SHARE}=await import('../../.test-build/opportunity-metrics.mjs');
  assert.equal(OPPORTUNITY_SPEC.peerShrinkIssuers,PEER_SHRINK_ISSUERS);assert.equal(OPPORTUNITY_SPEC.minimumIndustryIssuers,MINIMUM_INDUSTRY_ISSUERS);assert.equal(OPPORTUNITY_SPEC.assetHoldingShare,ASSET_HOLDING_SHARE);
- assert.equal(OPPORTUNITY_SPEC.version,'2.3.0-fair-calibration');
+ assert.equal(OPPORTUNITY_SPEC.version,'2.3.1-market-risk-valuation');
 });
 
 // Guards the rubric hash against code-only changes. If this fails, a change to
@@ -313,7 +313,7 @@ test('the rating-code fingerprint is pinned to RUBRIC_CODE_VERSION',async()=>{
  const curves=Object.entries(CURVES).map(([id,curve])=>[id,[-1e9,-1,-.1,0,.01,.05,.1,.2,.5,1,2,5,20,1e9].map(x=>gradeOnCurve(curve,x))]);
  const metrics=[operating.strong(),operating.weak(),company({cap:500,current:{revenue:100,netIncome:-10,operatingCashFlow:30,cash:100,assets:300,equity:200}})].map(row=>{const read=readCompanyMetrics(row);return [read.model,read.kind,Object.keys(RATING_MODELS).length,...['sales-multiple','fcf-yield','cash-debt','fcf-margin','runway','profit-margin','cash-conversion','gross-margin','growth','price-sales','book-yield'].map(id=>{const item=read.read(id);return [item.value,item.grade??null,item.reason??null];})];});
  const text=JSON.stringify([kinds,curves,metrics]);let hash=2166136261;for(const character of text){hash^=character.charCodeAt(0);hash=Math.imul(hash,16777619);}
- assert.deepEqual([RUBRIC_CODE_VERSION,(hash>>>0).toString(16)],[5,'9b8fbfc0']);
+ assert.deepEqual([RUBRIC_CODE_VERSION,(hash>>>0).toString(16)],[6,'9b8fbfc0']);
 });
 
 test('scan path: an ordinary operating company with SEC facts and a submissions SIC is rated, not insufficient',async()=>{
@@ -415,6 +415,22 @@ test('market risk caps downside risk for a collapsed, tiny or sub-dollar share a
  const small=operating.strong();Object.assign(small,{marketCap:22e6});
  const middle=Object.fromEntries(downside(small).calculation.inputs.map(item=>[item.name,item.value]))['market-risk-cap:size:grade'];
  assert.ok(middle>4.8&&middle<5.2,`$22M grades ${middle}`);
+});
+
+test('the market-risk cap also caps valuation: a nearly erased price is not evidence of cheapness',()=>{
+ const valuation=row=>evaluateOpportunity(row).factors.find(item=>item.id==='valuation');
+ const healthy=valuation(operating.strong());
+ assert.equal(healthy.calculation.inputs.some(item=>item.name.startsWith('market-risk-cap')),false);
+ const collapsed=operating.strong();Object.assign(collapsed,{price:1.08,marketCap:.65e6,return12m:-.9998,ma30w:2,low52w:.9,high52w:5000});
+ const capped=valuation(collapsed);
+ assert.equal(Object.fromEntries(capped.calculation.inputs.map(item=>[item.name,item.value]))['market-risk-cap:grade'],0);
+ assert.equal(capped.score,0);
+ assert.match(capped.rationale,/ليس دليلًا على قيمة/);
+ // A 60% fall in a large company only trims the ceiling to 8.
+ const fallen=operating.strong();Object.assign(fallen,{return12m:-.6});
+ const trimmed=valuation(fallen);
+ assert.equal(Object.fromEntries(trimmed.calculation.inputs.map(item=>[item.name,item.value]))['market-risk-cap:grade'],8);
+ assert.ok(trimmed.score<=8);
 });
 
 test('a share below the liquidity minimum keeps its score but ranks with partial ratings, judged by date not by feed rights',()=>{

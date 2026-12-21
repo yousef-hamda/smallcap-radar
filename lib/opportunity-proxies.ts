@@ -83,7 +83,9 @@ function gradeFactors(original:Snapshot,horizonMonths:number,replayTrace:boolean
   // A runway built on conflicted cash or cash-flow figures caps nothing.
   const runway=factor.id==='downsideRisk'&&applicable&&!conflictAffectsKeys(conflicts,METRIC_DEPENDENCIES.runway)?metrics.read('runway'):null;
   const runwayCap=runway&&runway.value!==null&&runway.value<1?{grade:hundredths(10*Math.max(0,runway.value)),years:runway.value,sources:runway.sources}:undefined;
-  const marketCap=factor.id==='downsideRisk'&&applicable?marketRiskCap(snapshot):undefined;
+  // The same market evidence caps valuation: a price the market has nearly
+  // erased makes every price ratio look cheap, which is not evidence of value.
+  const marketCap=(factor.id==='downsideRisk'||factor.id==='valuation')&&applicable?marketRiskCap(snapshot):undefined;
   output[factor.id]=factorEvidence(factor.id,graded,conflicts,metrics.model,applicable,runwayCap,marketCap);
   availability?.push({factorId:factor.id,factorWeight:factor.weight,applicable,components:graded.map(item=>({
    componentId:item.spec.id,label:item.spec.label,weight:item.spec.weight,optional:!!item.spec.optional,
@@ -118,7 +120,8 @@ const INSPECTED=new Set(['price','marketCap','revenue','netIncome','fcf','cash',
 type MarketRiskCap={grade:number;reasons:Array<{id:'collapse'|'size'|'sub-dollar';value:number;grade:number}>;sources:Provenance[]};
 /** The balance sheet cannot show the risk the market already priced: a share
  * that lost most of its value in a year, a company worth a few million dollars,
- * or a price under the $1 exchange minimum. Each caps downside risk:
+ * or a price under the $1 exchange minimum. Each caps downside risk and
+ * valuation (such a price makes every ratio look cheap):
  * 12-month return −50% → 10, −75% → 5, −90% → 2; market value $5M → 0,
  * $22M → 5, $100M → 10 (logarithmic); a price under $1 → 3. */
 export const MARKET_RISK_CAP={collapseFrom:-.5,sizeFloor:5e6,sizeFull:100e6,subDollarGrade:3} as const;
@@ -149,7 +152,7 @@ function factorEvidence(id:OpportunityFactorId,graded:Graded[],conflicts:string[
   proxy:true,coveragePct,confidence:'low',conflicts,
   sources:[...new Map([...observed.flatMap(item=>item.reading.sources),...(market&&found?market.sources:[])].map(source=>[JSON.stringify(source),source] as const)).values()],
   rationale:!applicable?'لا يوجد نموذج مالي مناسب لهذه الورقة، فلا تُحسب لها درجة.'
-   :`${RATING_MODEL_LABELS[model!]}. المدخلات المتاحة ${coveragePct}% من المدخلات الممكنة لهذا العامل، والدرجة محسوبة من المتاح فقط.${missing.length?` غير متاح: ${missing.join('، ')}.`:''}${conflicts.length?' حُجبت الأجزاء التي تتعارض مصادرها.':''}${cap&&found?` النقد يكفي أقل من سنة بمعدل الحرق الحالي، فالحد الأعلى ${cap.grade}/10.`:''}${calibration&&found?` معايرة النموذج ${calibration>0?'+':''}${calibration} لأن معايير هذه الفئة أسخى من معايير الشركات التشغيلية.`:''}${market&&found?` مخاطر السوق: ${market.reasons.map(item=>MARKET_RISK_TEXT[item.id](item.value)).join('، ')}؛ الحد الأعلى ${market.grade}/10.`:''}`,
+   :`${RATING_MODEL_LABELS[model!]}. المدخلات المتاحة ${coveragePct}% من المدخلات الممكنة لهذا العامل، والدرجة محسوبة من المتاح فقط.${missing.length?` غير متاح: ${missing.join('، ')}.`:''}${conflicts.length?' حُجبت الأجزاء التي تتعارض مصادرها.':''}${cap&&found?` النقد يكفي أقل من سنة بمعدل الحرق الحالي، فالحد الأعلى ${cap.grade}/10.`:''}${calibration&&found?` معايرة النموذج ${calibration>0?'+':''}${calibration} لأن معايير هذه الفئة أسخى من معايير الشركات التشغيلية.`:''}${market&&found?` مخاطر السوق: ${market.reasons.map(item=>MARKET_RISK_TEXT[item.id](item.value)).join('، ')}؛ الحد الأعلى ${market.grade}/10${id==='valuation'?' لأن الرخص الظاهر في سعر منهار أو شركة صغيرة جدًا ليس دليلًا على قيمة':''}.`:''}`,
   calculation:{rubricId:`${id}-model-v7-sector`,inputs:[{name:'model',value:model??'none'},...(calibration?[{name:'model-calibration',value:calibration}]:[]),...(cap?[{name:'runway-cap:years',value:shown(cap.years)},{name:'runway-cap:grade',value:cap.grade}]:[]),...(market?[...market.reasons.flatMap(item=>[{name:`market-risk-cap:${item.id}`,value:shown(item.value)},{name:`market-risk-cap:${item.id}:grade`,value:item.grade}]),{name:'market-risk-cap:grade',value:market.grade}]:[]),...graded.flatMap(item=>[
    {name:`${item.spec.id}:weight`,value:item.spec.weight},
    {name:`${item.spec.id}:grade`,value:item.grade===null?!applicable?'not-applicable':item.blocked?'withheld-conflict':`missing:${item.reading.reason??'component-requirement-unmet'}`:shown(item.grade)},

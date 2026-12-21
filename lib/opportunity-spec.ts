@@ -5,7 +5,7 @@ import {opportunityFactorPoints,opportunityPointsTotal,ratingStatusForCoverage} 
 /** Single shared contract for the unified opportunity category. */
 export const OPPORTUNITY_SPEC = {
   id: 'UNIFIED_OPPORTUNITY',
-  version: '2.3.0-fair-calibration',
+  version: '2.3.1-market-risk-valuation',
   defaultHorizonMonths: 6,
   inventoryPolicy:'complete-official-files-plus-unconfirmed-tracked-listings',
   supportedExchanges:['Nasdaq','NYSE','NYSE American','NYSE Arca','Cboe BZX','IEX','Texas Stock Exchange'],
@@ -98,8 +98,9 @@ export const NOT_RATED_SECURITY_TYPES:ReadonlySet<string>=new Set(['warrant','ri
  * 4: one evaluation cutoff per run.
  * 5: continuous intrinsic-value grade on market-base assumptions (v4); market
  * risk caps downside risk; thin trading ranks with partial ratings; family
- * calibration (MODEL_CALIBRATION). */
-export const RUBRIC_CODE_VERSION = 5;
+ * calibration (MODEL_CALIBRATION).
+ * 6: the market-risk cap also caps valuation. */
+export const RUBRIC_CODE_VERSION = 6;
 
 let specHash='';
 /** Identity of the whole rubric: weights, model tables, grading curves, the

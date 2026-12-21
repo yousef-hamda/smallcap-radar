@@ -964,7 +964,8 @@ test('research-fit pages retain canonical scores and ranks while requiring curre
  const make=(symbol,overrides={})=>({...base,symbol,asOf,cik:1,listingStatus:'current',securityType:'common',exchange:'Nasdaq',price:10,marketCap:100_000_000,medianDollarVolume20d:250_000,revenue:100_000_000,netIncome:10_000_000,fcf:12_000_000,cash:30_000_000,debt:1_000_000,ps:1,evSales:1,dilution:0,splitAdjusted:true,opportunityResearch:researched,provenance:{...base.provenance,securityType:official,exchange:official,price:market,marketCap:market,medianDollarVolume20d:market,revenue:sec,netIncome:sec,fcf:sec,cash:balance,debt:balance,ps:market,evSales:market,dilution:market},...overrides});
  const wrongIssuerResearch=structuredClone(researched);
  wrongIssuerResearch.earnings.annual[0].metrics.revenue.source.url='https://data.sec.gov/api/xbrl/companyfacts/CIK0000000002.json';
- const cases=[make('FIT-A'),make('FIT-MICRO',{marketCap:5_000_000}),make('FIT-B',{marketCap:4_500_000_000}),make('FIT-MEGA',{marketCap:5_000_000_001}),make('FIT-WARRANT',{securityType:'warrant'}),make('FIT-RISK',{debt:300_000_000}),make('FIT-LIQUIDITY',{medianDollarVolume20d:100_000}),make('FIT-ISSUER',{opportunityResearch:wrongIssuerResearch})];
+ // FIT-MICRO is a $25M micro-cap: at the $5M floor the market-risk cap sets valuation to 0, which leaves research fit by design.
+ const cases=[make('FIT-A'),make('FIT-MICRO',{marketCap:25_000_000}),make('FIT-B',{marketCap:4_500_000_000}),make('FIT-MEGA',{marketCap:5_000_000_001}),make('FIT-WARRANT',{securityType:'warrant'}),make('FIT-RISK',{debt:300_000_000}),make('FIT-LIQUIDITY',{medianDollarVolume20d:100_000}),make('FIT-ISSUER',{opportunityResearch:wrongIssuerResearch})];
  for(const snapshot of cases)await insertSnapshot(runId,snapshot).run();
  invalidateStateCache();
  await finishEvaluation(runId);

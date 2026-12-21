@@ -60,7 +60,8 @@ test('independent financial balances remain usable with missing or conflicted ea
 });
 
 test('market capitalization freshness is checked at its own dependency, not the newer financial publication',()=>{
- const s={...snapshot(),price:10,marketCap:20,revenue:100,fcf:20,provenance:{price:source(undefined,'2026-10-02',{availableAt:'2026-10-02T21:00:00Z'}),marketCap:source(undefined,'2024-10-02',{availableAt:'2024-10-02T21:00:00Z'}),revenue:source('2025-07-01','2026-06-30',{availableAt:'2026-10-02T20:00:00Z'}),fcf:source('2025-07-01','2026-06-30',{availableAt:'2026-10-02T20:00:00Z'})}};
+ // Real company sizes ($200M), so the market-risk size cap does not apply; ratios are unchanged.
+ const s={...snapshot(),price:10,marketCap:200e6,revenue:1000e6,fcf:200e6,provenance:{price:source(undefined,'2026-10-02',{availableAt:'2026-10-02T21:00:00Z'}),marketCap:source(undefined,'2024-10-02',{availableAt:'2024-10-02T21:00:00Z'}),revenue:source('2025-07-01','2026-06-30',{availableAt:'2026-10-02T20:00:00Z'}),fcf:source('2025-07-01','2026-06-30',{availableAt:'2026-10-02T20:00:00Z'})}};
  const held=alignSnapshotFinancials(s);assert.equal(held.ps,null);assert.equal(held.fcfYield,null);assert.equal(factor(held,'valuation').score,0);
  s.provenance.marketCap=source(undefined,'2026-10-02',{availableAt:'2026-10-02T21:00:00Z'});const fresh=alignSnapshotFinancials(s);assert.equal(fresh.ps,.2);assert.equal(fresh.fcfYield,1);assert(factor(fresh,'valuation').score>0);
 });
